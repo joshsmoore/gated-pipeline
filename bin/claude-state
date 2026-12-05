@@ -1,0 +1,198 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# bin/claude-state — write structured pipeline state at a gate.
+#
+# WHY THIS EXISTS. bin/claude-status derived its numbers by regex-parsing prose
+# markdown, and got them wrong in six consecutive features: `lane: null` against
+# a log saying HEAVY, `blockers: 0` against a log listing three,
+# `approval_recorded: false` against a section reading "Approved by the
+# maintainer", and a phantom phase conjured from an appended `##` heading. Every
+# retrospective from 016 onward prescribed the same fix — "emit
+# status/state/{plan,phase-N,qa}.json at each gate and read only those" — and it
+# was never built, so /wrap-up kept baking wrong numbers into run-record.json.
+#
+# This is the writer half. Each gate states what happened, in JSON, as a fact.
+# The reader (bin/claude-status) prefers these files and falls back to prose
+# only when a gate has not spoken — and says which source it used.
+#
+# The slug is REQUIRED and never inferred. That is deliberate, and the same
+# lesson emit-telemetry.sh records: the activity hook guessed the slug from the
+# branch and stamped ~half of 014's events onto a concurrent worktree's feature.
+#
+# Usage:
+#   claude-state --slug <slug> --gate <plan|skeleton|build|phase-N|qa> [options]
+#
+#   --set a.b=value     Set one dotted path. Repeatable. Values are coerced:
+#                       true/false/null, integers, floats, else string.
+#   --json '<object>'   Deep-merge a JSON object into the document.
+#   --json-file <path>  Same, read from a file (for anything large).
+#   --print             Print the resulting document to stdout.
+#   --assert            Verify the file exists and re-reads as valid JSON after
+#                       writing; exit 1 if not. A gate that cannot prove it
+#                       produced output is not a gate.
+#
+# Examples:
+#   claude-state --slug 024-x --gate plan \
+#     --set lane=HEAVY --set adversary.blockers=5 --set adversary.concerns=10
+#   claude-state --slug 024-x --gate phase-1 --json '{"tasks":{"total":4,"done":4}}'
+#
+# Exit codes: 0 ok · 1 assertion failed · 2 usage/environment error.
+#
+# Stdlib only — runs on the host's system Ruby (no bundler, no gems).
+
+require "json"
+require "time"
+require "fileutils"
+
+module ClaudeState
+  SCHEMA = 1
+  GATE_PATTERN = /\A(plan|skeleton|build|qa|phase-[\w.]+)\z/
+
+  module_function
+
+  def proj_root
+    root = ENV["CLAUDE_PROJECT_DIR"]
+    root && !root.empty? ? root : Dir.pwd
+  end
+
+  # "true"/"false"/"null" and numerics become their JSON types; everything else
+  # stays a string. Without this every count would land as "5" and the reader
+  # would be comparing strings to integers.
+  def coerce(raw)
+    case raw
+    when "true" then true
+    when "false" then false
+    when "null", "" then nil
+    when /\A-?\d+\z/ then raw.to_i
+    when /\A-?\d+\.\d+\z/ then raw.to_f
+    else raw
+    end
+  end
+
+  # Assigns into a nested hash by dotted path, creating intermediate hashes.
+  # A path segment that currently holds a non-hash is overwritten rather than
+  # raising — the caller's newer statement wins.
+  def assign(doc, path, value)
+    keys = path.split(".")
+    last = keys.pop
+    node = doc
+    keys.each do |key|
+      node[key] = {} unless node[key].is_a?(Hash)
+      node = node[key]
+    end
+    node[last] = value
+    doc
+  end
+
+  def deep_merge(base, other)
+    base.merge(other) do |_key, old, new|
+      old.is_a?(Hash) && new.is_a?(Hash) ? deep_merge(old, new) : new
+    end
+  end
+
+  def parse_args(argv)
+    opts = { sets: [], merges: [], print: false, assert: false }
+    until argv.empty?
+      case (arg = argv.shift)
+      when "--slug"      then opts[:slug] = argv.shift
+      when "--gate"      then opts[:gate] = argv.shift
+      when "--set"       then opts[:sets] << argv.shift.to_s
+      when "--json"      then opts[:merges] << argv.shift.to_s
+      when "--json-file" then opts[:merges] << File.read(argv.shift.to_s, mode: "r:UTF-8")
+      when "--print"     then opts[:print] = true
+      when "--assert"    then opts[:assert] = true
+      when "-h", "--help" then opts[:help] = true
+      else
+        raise ArgumentError, "unknown argument: #{arg}"
+      end
+    end
+    opts
+  end
+
+  def state_path(root, slug, gate)
+    File.join(root, "specs", slug, "status", "state", "#{gate}.json")
+  end
+
+  def load_existing(path)
+    return {} unless File.exist?(path)
+
+    JSON.parse(File.read(path, mode: "r:UTF-8"))
+  rescue JSON::ParserError
+    # A corrupt file must not silently swallow this gate's statement. Keep the
+    # bad copy for forensics and start clean rather than aborting the run.
+    File.rename(path, "#{path}.corrupt-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}")
+    {}
+  end
+
+  def run(argv)
+    opts = parse_args(argv)
+    if opts[:help]
+      puts File.read(__FILE__, mode: "r:UTF-8").lines[2..44].map { |l| l.sub(/\A# ?/, "") }.join
+      return 0
+    end
+
+    slug = opts[:slug].to_s
+    gate = opts[:gate].to_s
+    raise ArgumentError, "--slug is REQUIRED (never inferred)" if slug.empty?
+    raise ArgumentError, "--gate is REQUIRED (plan | skeleton | build | qa | phase-N)" if gate.empty?
+    raise ArgumentError, "--gate must match plan | skeleton | build | qa | phase-N, got #{gate.inspect}" unless gate.match?(GATE_PATTERN)
+
+    root = proj_root
+    feature_dir = File.join(root, "specs", slug)
+    raise ArgumentError, "specs/#{slug} does not exist under #{root}" unless Dir.exist?(feature_dir)
+
+    path = state_path(root, slug, gate)
+    doc = load_existing(path)
+
+    opts[:merges].each do |raw|
+      parsed = JSON.parse(raw)
+      raise ArgumentError, "--json must be a JSON object, got #{parsed.class}" unless parsed.is_a?(Hash)
+
+      doc = deep_merge(doc, parsed)
+    end
+
+    opts[:sets].each do |pair|
+      key, _, raw = pair.partition("=")
+      raise ArgumentError, "--set expects key=value, got #{pair.inspect}" if key.empty? || !pair.include?("=")
+
+      assign(doc, key, coerce(raw))
+    end
+
+    doc = doc.merge(
+      "schema" => SCHEMA,
+      "slug" => slug,
+      "gate" => gate,
+      "updated_at" => Time.now.utc.iso8601
+    )
+
+    FileUtils.mkdir_p(File.dirname(path))
+    File.write(path, "#{JSON.pretty_generate(doc)}\n")
+
+    if opts[:assert]
+      unless File.exist?(path) && (JSON.parse(File.read(path, mode: "r:UTF-8")) rescue nil)
+        warn "claude-state: ASSERTION FAILED — #{path} is missing or unparseable after write."
+        return 1
+      end
+    end
+
+    puts JSON.pretty_generate(doc) if opts[:print]
+    warn "claude-state: wrote #{path.sub("#{root}/", '')}" unless opts[:print]
+    0
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  begin
+    exit ClaudeState.run(ARGV)
+  rescue ArgumentError => e
+    warn "claude-state: #{e.message}"
+    exit 2
+  rescue JSON::ParserError => e
+    warn "claude-state: invalid JSON: #{e.message}"
+    exit 2
+  rescue StandardError => e
+    warn "claude-state: #{e.class}: #{e.message}"
+    exit 2
+  end
+end

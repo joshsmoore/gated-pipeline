@@ -1,0 +1,13 @@
+name: test
+on: [push, pull_request]
+jobs:
+  rspec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - run: gem install rspec --no-document
+      - run: rspec spec
+      - run: bash -n hooks/*.sh skills/implement-phase/scripts/*.sh

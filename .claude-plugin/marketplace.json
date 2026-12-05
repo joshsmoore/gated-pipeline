@@ -1,0 +1,8 @@
+{
+  "name": "gated-pipeline",
+  "owner": { "name": "Josh Moore" },
+  "description": "A gated AI development pipeline for Claude Code.",
+  "plugins": [
+    { "name": "gated-pipeline", "source": "./", "description": "Issue → plan → build → QA → ship, with a human gate at every stage." }
+  ]
+}

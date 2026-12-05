@@ -1,0 +1,8 @@
+{
+  "name": "gated-pipeline",
+  "version": "0.1.0",
+  "description": "An issue → plan → build → QA → ship pipeline for Claude Code, with an independent gate at every stage that halts for a human.",
+  "author": { "name": "Josh Moore" },
+  "license": "MIT",
+  "keywords": ["workflow", "pipeline", "planning", "code-review", "qa", "github"]
+}

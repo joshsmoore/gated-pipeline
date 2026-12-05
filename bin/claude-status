@@ -1,0 +1,729 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# bin/claude-status — read-only pipeline-status reporter for a feature.
+#
+# Aggregates the artifacts the /plan-issue → plan-adversary → /implement-phase
+# workflow already writes (orchestration-log.md, tasks.md, plan.md/spec.md,
+# QA-REPORT.md, .planning/STATE.md) plus the hook activity log, and renders:
+#
+#   specs/<slug>/status/status.html   — human dashboard (auto-opened by nobody;
+#                                        just open the file)
+#   specs/<slug>/status/status.json   — machine-readable state + activity summary
+#                                        (for an AI to review for process tuning)
+#
+# It NEVER mutates the repo's source — only writes inside specs/<slug>/status/.
+#
+# Usage:
+#   bin/claude-status                 # detect feature from git branch, print to terminal
+#   bin/claude-status <slug>          # a specific feature dir under specs/
+#   bin/claude-status --write         # (re)generate status.html + status.json, no stdout
+#   bin/claude-status --no-github     # skip the gh PR/issue lookups (faster/offline)
+#
+# Stdlib only — runs on the host's system Ruby (no bundler, no gems).
+
+require "json"
+require "time"
+require "cgi"
+require "fileutils"
+require "timeout"
+
+module ClaudeStatus
+  module_function
+
+  def proj_root
+    ENV["CLAUDE_PROJECT_DIR"] && !ENV["CLAUDE_PROJECT_DIR"].empty? ? ENV["CLAUDE_PROJECT_DIR"] : Dir.pwd
+  end
+
+  # ---- feature detection -------------------------------------------------
+
+  def detect_slug(root, arg)
+    return arg if arg && !arg.empty?
+
+    branch = `git -C #{shq(root)} rev-parse --abbrev-ref HEAD 2>/dev/null`.strip
+    case branch
+    when %r{\Afeature/(.+)\z}
+      cand = Regexp.last_match(1)
+      return cand if Dir.exist?(File.join(root, "specs", cand))
+    when %r{\Aphase/(.+)-p\d+\z}
+      cand = Regexp.last_match(1)
+      return cand if Dir.exist?(File.join(root, "specs", cand))
+    end
+
+    # fallback: most-recently-modified specs subdir
+    dirs = Dir.glob(File.join(root, "specs", "*")).select { |d| File.directory?(d) }
+    dirs.max_by { |d| File.mtime(d) }&.then { |d| File.basename(d) }
+  end
+
+  def shq(str)
+    "'" + str.to_s.gsub("'", "'\\\\''") + "'"
+  end
+
+  # ALWAYS read as UTF-8, never the locale's default external encoding.
+  #
+  # Without this the whole tool dies with "invalid byte sequence in US-ASCII"
+  # the moment a log contains an em-dash — which every one of them does. And it
+  # dies INVISIBLY: regen-status.sh invokes it as
+  # `ruby bin/claude-status --write >/dev/null 2>&1 || true`, so under a hook,
+  # cron or CI shell with no LANG set, status.json simply stops regenerating and
+  # nothing anywhere says so. That is the most likely explanation for the frozen
+  # status.json blamed on "hooks" in 013/014/016.
+  #
+  # `scrub` keeps a stray invalid byte from taking the report down; a mangled
+  # character is a better outcome than no report.
+  def read(path)
+    return nil unless File.exist?(path)
+
+    File.read(path, mode: "r:UTF-8").scrub
+  end
+
+  def read_json(path)
+    JSON.parse(read(path).to_s)
+  rescue JSON::ParserError, TypeError
+    nil
+  end
+
+  # ---- parsers -----------------------------------------------------------
+
+  # Count severity-tagged findings ("3 blockers", or one tagged bullet/table row
+  # per finding). Returns nil — NOT 0 — when neither shape is present.
+  #
+  # The distinction is the whole point. The old implementation returned
+  # `text.scan(/\bBLOCKER\b/).size`, which cannot match the plural "BLOCKERS"
+  # the adversary actually writes, so it reported a confident `blockers: 0`
+  # against a log reading "BLOCKERS PRESENT — 3 blockers, 8 concerns". /wrap-up
+  # then copied that zero into run-record.json as the permanent record. A number
+  # the parser could not read must come back as "unknown", never as zero.
+  def count_findings(text, word)
+    return nil unless text
+
+    # `(?<!\w)` so a finding ID does not read as a count: "- B1 BLOCKERS: race"
+    # otherwise matches "1 BLOCKERS" and reports one blocker for a log listing
+    # several. Caught by spec/lib/claude_status_spec.rb.
+    if (m = text.match(/(?<!\w)(\d+)\s+#{word}s?\b/i))
+      return m[1].to_i
+    end
+
+    tagged = text.lines.count { |line| line.match?(/\A\s*(?:[-*+]|\|)\s.*\b#{word}S?\b/i) }
+    tagged.positive? ? tagged : nil
+  end
+
+  def parse_orchestration(text)
+    out = { present: !text.nil?, runs: 0, issue: nil, lane: nil,
+            adversary_ran: false, verdict: nil, blockers: nil, concerns: nil,
+            approval_recorded: false, warnings: [] }
+    return out unless text
+
+    out[:runs] = text.scan(/^##\s+Run\b.*$/).size
+    if (m = text.match(/\*\*Issue:\*\*\s*\[#(\d+)\s*[—\-:]?\s*([^\]]*)\]\(([^)]+)\)/))
+      out[:issue] = { number: m[1].to_i, title: m[2].strip, url: m[3].strip }
+    elsif (m = text.match(/\*\*Issue:\*\*\s*#(\d+)/))
+      out[:issue] = { number: m[1].to_i, title: nil, url: nil }
+    end
+
+    # Tolerate every shape the logs actually use. The previous regex demanded
+    # `**Lane chosen:` followed directly by the value, but every log writes
+    # `**Lane chosen:** HEAVY` — the closing `**` sat between the colon and the
+    # value, so the match failed and lane came back nil for six features.
+    # Also handles `- **Lane:** LIGHT`, the `| Lane | HEAVY |` table row, and
+    # `### Lane chosen — **LIGHT**` (em-dash separator, 020).
+    if (m = text.match(/\*{0,2}Lane(?:\s+chosen)?\*{0,2}\s*[:|\u2014\u2013-]\s*\*{0,2}\s*(SKELETON|LIGHT|HEAVY)\b/i))
+      out[:lane] = m[1].upcase
+    else
+      out[:warnings] << "lane not found in orchestration-log.md"
+    end
+
+    out[:adversary_ran] = !!(text =~ /###\s+Adversary review/i) || text.include?("plan-adversary")
+    out[:verdict] = Regexp.last_match(1).strip if text.match(/\*\*Verdict:\s*([^*]+)\*\*/i)
+
+    out[:blockers] = count_findings(text, "BLOCKER")
+    out[:concerns] = count_findings(text, "CONCERN")
+    if out[:adversary_ran]
+      out[:warnings] << "blocker count not readable from prose" if out[:blockers].nil?
+      out[:warnings] << "concern count not readable from prose" if out[:concerns].nil?
+    end
+
+    out[:approval_recorded] = approval_recorded?(text)
+    out[:warnings] << "approval not found in orchestration-log.md" unless out[:approval_recorded]
+    out
+  end
+
+  # Approval is recorded in at least three shapes across the logs: an explicit
+  # "Approved by the maintainer" line, an `### Approval` section, or (the
+  # original heuristic) an `### Integration branch` section carrying real
+  # content rather than its placeholder. 020's log used the first and was read
+  # as `approval_recorded: false`; 023's used a table under a heading the
+  # heuristic did not look for.
+  def approval_recorded?(text)
+    return true if text.match?(/\bApproved\b[^\n]*\b(by|:)\b/i)
+    return true if text.match?(/\*\*Approved\*\*/i)
+    # "Approv" not "Approval": the logs head this section `### Approved — <date>`
+    # (023) as often as `### Approval` (020).
+    return true if section_has_content?(text, /###\s+Approv/i)
+
+    section_has_content?(text, /###\s+Integration branch/i)
+  end
+
+  # True when the section under `heading` carries something other than blank
+  # lines, an italic placeholder, or the next heading.
+  def section_has_content?(text, heading)
+    idx = text =~ heading
+    return false unless idx
+
+    tail = text[idx..].split("\n")[1..] || []
+    meaningful = tail.take(8).map(&:strip).reject do |line|
+      line.empty? || line.start_with?("_(") || line.start_with?("#")
+    end
+    !meaningful.empty?
+  end
+
+  def parse_tasks(text)
+    return { present: false, phases: [], total: 0, done: 0 } unless text
+
+    phases = []
+    current = nil
+    ungrouped = { num: nil, title: "Ungrouped", tasks: [] }
+    text.each_line do |line|
+      # The id must START WITH A DIGIT. `[\w.]+` matched any word, so an
+      # appended `## Phase notes` / `## Phased rollout` heading conjured a
+      # phantom phase with zero tasks into the report (023 finding 5).
+      if (m = line.match(/^##\s+Phase\s+(\d[\w.]*)\s*[—:\-]?\s*(.*)$/))
+        current = { num: m[1], title: m[2].strip, tasks: [] }
+        phases << current
+      # The task ID is commonly emphasised — `- [x] **T001** — …` (every heavy-lane
+      # tasks.md writes it that way). Tolerate surrounding `*`/`_` markers and the
+      # em-dash/colon separator that follows, or every task silently parses as
+      # absent and each phase reports 0/0 while its heading still lists.
+      elsif (m = line.match(/^[-*]\s+\[([ xX])\]\s+[*_]{0,2}(T\d+)[*_]{0,2}\s*[—:\-]?\s*(.*)$/))
+        task = { id: m[2], done: m[1].downcase == "x", title: short(m[3]) }
+        (current || ungrouped)[:tasks] << task
+      end
+    end
+    phases << ungrouped unless ungrouped[:tasks].empty?
+
+    all = phases.flat_map { |p| p[:tasks] }
+    { present: true, phases: phases, total: all.size, done: all.count { |t| t[:done] } }
+  end
+
+  def parse_qa(text)
+    return { present: false, verdict: nil } unless text
+
+    scope = text
+    if (i = text =~ /^##\s+Verdict/i)
+      scope = text[i..]
+    end
+    verdict = nil
+    if (m = scope.match(/\*\*(READY|BLOCKERS?|BLOCKED)\b\.?\*\*/i))
+      verdict = m[1].upcase.sub(/\AREADY\z/, "READY")
+    end
+    { present: true, verdict: verdict }
+  end
+
+  def parse_state(text)
+    return nil unless text
+
+    fm = text[/\A---\s*\n(.*?)\n---/m, 1]
+    return nil unless fm
+
+    grab = ->(k) { fm[/^\s*#{k}:\s*"?([^"\n]+)"?/, 1]&.strip }
+    {
+      milestone: grab.call("milestone_name") || grab.call("milestone"),
+      status: grab.call("status"),
+      total_phases: fm[/total_phases:\s*(\d+)/, 1]&.to_i,
+      completed_phases: fm[/completed_phases:\s*(\d+)/, 1]&.to_i,
+      percent: fm[/percent:\s*(\d+)/, 1]&.to_i
+    }
+  end
+
+  def short(str, len = 72)
+    s = str.to_s.dup
+    s = s.sub(/\*\*DONE\.?\*\*/i, "")
+    s = s.gsub(/[`*_]/, "").gsub(/\s+/, " ").strip
+    s.length > len ? "#{s[0, len - 1]}…" : s
+  end
+
+  # ---- activity log ------------------------------------------------------
+
+  def parse_activity(path)
+    out = { present: false, total: 0, by_tool: {}, bash_top: [], mcp_top: [],
+            subagents: {}, in_subagent: {} }
+    return out unless path && File.exist?(path)
+
+    out[:present] = true
+    bash = Hash.new(0)
+    mcp = Hash.new(0)
+    File.foreach(path, mode: "r:UTF-8") do |line|
+      rec = (JSON.parse(line) rescue nil)
+      next unless rec
+
+      out[:total] += 1
+      tool = rec["tool"].to_s
+      out[:by_tool][tool] = (out[:by_tool][tool] || 0) + 1
+      if rec["agent_type"] && !rec["agent_type"].to_s.empty?
+        at = rec["agent_type"].to_s
+        out[:in_subagent][at] = (out[:in_subagent][at] || 0) + 1
+      end
+
+      if %w[Task Agent].include?(tool)
+        sub = rec["summary"].to_s.split(":").first.to_s.strip
+        sub = "(unknown)" if sub.empty?
+        out[:subagents][sub] = (out[:subagents][sub] || 0) + 1
+      elsif tool == "Bash"
+        bash[bash_key(rec["summary"].to_s)] += 1
+      elsif tool.start_with?("mcp__")
+        mcp[tool] += 1
+      end
+    end
+    out[:bash_top] = bash.sort_by { |_, n| -n }.first(15).map { |k, n| { key: k, count: n } }
+    out[:mcp_top]  = mcp.sort_by { |_, n| -n }.first(15).map { |k, n| { key: k, count: n } }
+    out[:subagents] = out[:subagents].sort_by { |_, n| -n }.to_h
+    out[:in_subagent] = out[:in_subagent].sort_by { |_, n| -n }.to_h
+    out
+  end
+
+  def bash_key(cmd)
+    toks = cmd.to_s.strip.split(/\s+/)
+    return "(empty)" if toks.empty?
+
+    # "docker compose <sub>" and "git <sub>" read better as two tokens.
+    if %w[docker git gh bin].include?(toks[0]) && toks[1]
+      "#{toks[0]} #{toks[1]}"
+    else
+      toks[0]
+    end
+  end
+
+  # ---- github (best-effort, time-boxed) ----------------------------------
+
+  def gh_json(args, timeout: 5)
+    out = +""
+    Timeout.timeout(timeout) do
+      IO.popen(["gh", *args, { err: File::NULL }]) { |io| out << io.read }
+    end
+    return nil unless $?&.success? && !out.strip.empty?
+
+    JSON.parse(out)
+  rescue StandardError
+    nil
+  end
+
+  def symbolize_top(hash)
+    hash.each_with_object({}) { |(k, v), o| o[k.to_sym] = v }
+  end
+
+  # Time-boxed gh lookups, cached in the prior status.json for `ttl` seconds so
+  # the per-turn Stop hook doesn't pay gh latency on every turn (incl. negative
+  # results — a missing/unauthed gh is cached too).
+  def fetch_github(slug, issue_number, enabled, prior, ttl)
+    if prior && prior["fetched_at"]
+      begin
+        return symbolize_top(prior) if (Time.now.utc - Time.parse(prior["fetched_at"])) < ttl
+      rescue StandardError
+        nil
+      end
+    end
+    stamp = Time.now.utc.iso8601
+    return { available: false, fetched_at: stamp } unless enabled
+    return { available: false, fetched_at: stamp } unless system("command -v gh >/dev/null 2>&1")
+
+    feature = gh_json(["pr", "list", "--head", "feature/#{slug}",
+                       "--state", "all", "--json", "number,title,state,url", "--limit", "1"])
+    all = gh_json(["pr", "list", "--state", "all", "--limit", "60",
+                   "--json", "number,title,state,headRefName,url"]) || []
+    phase_prs = all.select { |pr| pr["headRefName"].to_s.start_with?("phase/#{slug}-") }
+    issue = nil
+    if issue_number
+      issue = gh_json(["issue", "view", issue_number.to_s, "--json", "number,title,state,url"])
+    end
+    { available: true, feature_pr: (feature || []).first, phase_prs: phase_prs, issue: issue,
+      fetched_at: stamp }
+  end
+
+  # ---- assemble ----------------------------------------------------------
+
+  # ---- gate state (authoritative when present) ---------------------------
+
+  # Reads the JSON each gate writes via bin/claude-state into
+  # specs/<slug>/status/state/. These are STATEMENTS OF FACT from the gate that
+  # did the work; the prose parsers above are a best-effort fallback for runs
+  # that predate the writers, or gates that did not emit.
+  def read_gate_state(base)
+    dir = File.join(base, "status", "state")
+    out = { plan: nil, skeleton: nil, build: nil, phases: {}, qa: nil, unreadable: [] }
+    return out unless Dir.exist?(dir)
+
+    Dir.glob(File.join(dir, "*.json")).sort.each do |path|
+      name = File.basename(path, ".json")
+      doc = read_json(path)
+      if doc.nil?
+        out[:unreadable] << name
+        next
+      end
+
+      case name
+      when "plan" then out[:plan] = doc
+      when "skeleton" then out[:skeleton] = doc
+      when "build" then out[:build] = doc
+      when "qa" then out[:qa] = doc
+      when /\Aphase-(.+)\z/ then out[:phases][Regexp.last_match(1)] = doc
+      end
+    end
+    out
+  end
+
+  # Overlays a gate's stated facts onto the prose-parsed values. The gate wins
+  # on every key it actually states; anything it omits keeps the parsed value,
+  # so a partially-populated state file is still an improvement rather than a
+  # regression.
+  def overlay_plan_state(orch, plan)
+    return orch.merge(source: "prose") unless plan
+
+    out = orch.merge(source: "state")
+    out[:lane] = plan["lane"].to_s.upcase if plan["lane"]
+    if (issue = plan["issue"])
+      out[:issue] = { number: issue["number"], title: issue["title"], url: issue["url"] }
+    end
+    if (adv = plan["adversary"])
+      out[:adversary_ran] = adv.fetch("ran", out[:adversary_ran])
+      out[:blockers] = adv["blockers"] if adv.key?("blockers")
+      out[:concerns] = adv["concerns"] if adv.key?("concerns")
+      out[:verdict] = adv["verdict"] if adv["verdict"]
+    end
+    if (approval = plan["approval"])
+      out[:approval_recorded] = approval.fetch("recorded", out[:approval_recorded])
+    end
+    # Warnings describe the prose fallback. Once a gate has spoken they are
+    # noise about a source no longer being relied on.
+    out[:warnings] = []
+    out
+  end
+
+  def overlay_qa_state(qa, doc)
+    return qa.merge(source: "prose") unless doc
+
+    qa.merge(present: true, verdict: doc["verdict"] || qa[:verdict], source: "state")
+  end
+
+  def build(root, slug, github_enabled)
+    base = File.join(root, "specs", slug)
+    gate_state = read_gate_state(base)
+    orch = overlay_plan_state(parse_orchestration(read(File.join(base, "orchestration-log.md"))),
+                              gate_state[:plan])
+    tasks = parse_tasks(read(File.join(base, "tasks.md")))
+    qa = overlay_qa_state(parse_qa(read(File.join(base, "QA-REPORT.md"))), gate_state[:qa])
+    state = parse_state(read(File.join(root, ".planning", "STATE.md")))
+    activity = parse_activity(File.join(base, "status", "activity.jsonl"))
+    plan_present = File.exist?(File.join(base, "plan.md"))
+    spec_present = File.exist?(File.join(base, "spec.md"))
+    issue_no = orch[:issue] && orch[:issue][:number]
+    prior = read_json(File.join(base, "status", "status.json"))
+    github = fetch_github(slug, issue_no, github_enabled, prior && prior["github"], 600)
+
+    {
+      slug: slug,
+      generated_at: Time.now.utc.iso8601,
+      lane: orch[:lane] || (spec_present ? "HEAVY" : (plan_present ? "LIGHT" : nil)),
+      plan_present: plan_present,
+      spec_present: spec_present,
+      orchestration: orch,
+      gate_state: {
+        plan: !gate_state[:plan].nil?,
+        skeleton: !gate_state[:skeleton].nil?,
+        build: !gate_state[:build].nil?,
+        phases: gate_state[:phases].keys.sort,
+        qa: !gate_state[:qa].nil?,
+        unreadable: gate_state[:unreadable]
+      },
+      phase_state: gate_state[:phases],
+      skeleton_state: gate_state[:skeleton],
+      build_state: gate_state[:build],
+      tasks: tasks,
+      qa: qa,
+      state: state,
+      activity: activity,
+      github: github
+    }
+  end
+
+  # ---- renderers ---------------------------------------------------------
+
+  def mark(bool)
+    bool ? "✅" : "⬜"
+  end
+
+  # nil means "the parser could not read this", which must never render as 0 —
+  # that conflation is what put `blockers: 0` into run-record.json against a log
+  # listing three.
+  def count_label(value)
+    value.nil? ? "unknown" : value.to_s
+  end
+
+  def render_text(d)
+    o = d[:orchestration]
+    lines = []
+    lines << ""
+    issue = o[:issue] ? "issue ##{o[:issue][:number]}" : "no issue"
+    lines << "  #{d[:slug]}  ·  #{issue}  ·  #{d[:lane] || '—'} lane"
+    lines << "  " + ("─" * 68)
+    lines << "  PLAN      #{mark(d[:plan_present])} plan.md#{d[:spec_present] ? ' · spec.md' : ''}#{o[:runs].positive? ? " (#{o[:runs]} run(s))" : ''}"
+    findings = "#{count_label(o[:blockers])} blocker(s), #{count_label(o[:concerns])} concern(s)"
+    adv = o[:adversary_ran] ? "ran — #{o[:verdict] || 'see log'} · #{findings}" : "not run"
+    lines << "  ADVERSARY #{mark(o[:adversary_ran])} #{adv}"
+    lines << "  APPROVAL  #{mark(o[:approval_recorded])} #{o[:approval_recorded] ? 'recorded' : 'not recorded'}"
+    lines << "  SOURCE    #{o[:source] == 'state' ? '📄 status/state/plan.json (gate-stated)' : '📝 orchestration-log.md (parsed prose)'}"
+    Array(o[:warnings]).each { |w| lines << "  ⚠️  #{w}" }
+    lines << "  " + ("─" * 68)
+    d[:tasks][:phases].each do |p|
+      done = p[:tasks].count { |t| t[:done] }
+      tot = p[:tasks].size
+      icon = tot.positive? && done == tot ? "✅" : (done.positive? ? "🟡" : "⬜")
+      label = "Phase #{p[:num]} #{p[:title]}".strip
+      lines << format("   %-44s %s  %d/%d", label[0, 44], icon, done, tot)
+    end
+    if d[:lane] == "SKELETON"
+      lines << "  SKELETON  #{skeleton_label(d[:skeleton_state])}"
+      lines << "  BUILD     #{build_label(d[:build_state])}"
+    end
+    if d[:tasks][:total].positive?
+      lines << "  " + ("─" * 68)
+      lines << "  TASKS     #{d[:tasks][:done]}/#{d[:tasks][:total]} complete"
+    end
+    qa_v = d[:qa][:verdict]
+    lines << "  QA        #{mark(qa_v == 'READY')} #{qa_v || 'not run'}"
+    if d[:github][:available]
+      fp = d[:github][:feature_pr]
+      lines << "  PR→main   #{fp ? "##{fp['number']} #{fp['state']}" : 'not opened'}"
+    end
+    a = d[:activity]
+    lines << "  ACTIVITY  #{a[:total]} tool calls" if a[:present]
+    lines << ""
+    lines.join("\n")
+  end
+
+  def skeleton_label(state)
+    return "#{mark(false)} not reviewed" unless state
+    return "#{mark(true)} skipped (no new classes)" if state["skipped"]
+
+    "#{mark(true)} approved"
+  end
+
+  def build_label(state)
+    return "#{mark(false)} not stated" unless state
+
+    review = state["review"] || {}
+    "#{mark(true)} PR ##{state.dig('pr', 'number') || '?'} · review: " \
+      "#{count_label(review['findings'])} finding(s), #{count_label(review['fixed'])} fixed"
+  end
+
+  def bar(done, total)
+    return "" if total.zero?
+
+    width = 14
+    filled = (done.to_f / total * width).round
+    "#{'█' * filled}#{'░' * (width - filled)}"
+  end
+
+  def h(str)
+    CGI.escapeHTML(str.to_s)
+  end
+
+  def render_html(d)
+    o = d[:orchestration]
+    a = d[:activity]
+    g = d[:github]
+    issue_link = if o[:issue] && o[:issue][:url]
+                   "<a href=\"#{h(o[:issue][:url])}\">##{o[:issue][:number]}</a>"
+                 elsif o[:issue]
+                   "##{o[:issue][:number]}"
+                 else
+                   "—"
+                 end
+
+    gate = lambda do |ok, label, detail|
+      cls = ok ? "ok" : "todo"
+      <<~ROW
+        <div class="gate #{cls}">
+          <span class="dot"></span>
+          <div><strong>#{h(label)}</strong><div class="muted">#{detail}</div></div>
+        </div>
+      ROW
+    end
+
+    phases_html = d[:tasks][:phases].map do |p|
+      done = p[:tasks].count { |t| t[:done] }
+      tot = p[:tasks].size
+      state = tot.positive? && done == tot ? "done" : (done.positive? ? "wip" : "todo")
+      tasks_html = p[:tasks].map do |t|
+        "<li class=\"#{t[:done] ? 'done' : 'todo'}\"><span class=\"tdot\"></span><code>#{h(t[:id])}</code> #{h(t[:title])}</li>"
+      end.join("\n")
+      <<~PH
+        <div class="phase #{state}">
+          <div class="phead">
+            <div><span class="pbadge">Phase #{h(p[:num])}</span> #{h(p[:title])}</div>
+            <div class="pcount"><span class="barwrap">#{bar(done, tot)}</span> #{done}/#{tot}</div>
+          </div>
+          <ul class="tasks">#{tasks_html}</ul>
+        </div>
+      PH
+    end.join("\n")
+
+    bash_html = a[:bash_top].map { |x| "<tr><td><code>#{h(x[:key])}</code></td><td class=\"num\">#{x[:count]}</td></tr>" }.join("\n")
+    mcp_html  = a[:mcp_top].map  { |x| "<tr><td><code>#{h(x[:key])}</code></td><td class=\"num\">#{x[:count]}</td></tr>" }.join("\n")
+    subs_html = if a[:subagents].empty?
+                  "<p class=\"muted\">No subagents spawned in the logged window.</p>"
+                else
+                  a[:subagents].map { |k, n| "<span class=\"chip\">#{h(k)} <b>#{n}</b></span>" }.join(" ")
+                end
+
+    pr_html = if g[:available]
+                fp = g[:feature_pr]
+                phases_prs = (g[:phase_prs] || []).map do |pr|
+                  "<li><a href=\"#{h(pr['url'])}\">##{pr['number']}</a> <span class=\"tag\">#{h(pr['state'])}</span> #{h(pr['title'])}</li>"
+                end.join("\n")
+                feat = fp ? "<a href=\"#{h(fp['url'])}\">##{fp['number']}</a> <span class=\"tag\">#{h(fp['state'])}</span> #{h(fp['title'])}" : "not opened"
+                "<p><strong>Feature → main PR:</strong> #{feat}</p>" +
+                  (phases_prs.empty? ? "" : "<p><strong>Phase PRs:</strong></p><ul class=\"plain\">#{phases_prs}</ul>")
+              else
+                "<p class=\"muted\">GitHub lookup skipped/offline.</p>"
+              end
+
+    state_html = if d[:state]
+                   s = d[:state]
+                   "<p class=\"muted\">Milestone <strong>#{h(s[:milestone])}</strong> · #{s[:completed_phases]}/#{s[:total_phases]} phases · #{s[:percent]}%</p>"
+                 else
+                   ""
+                 end
+
+    <<~HTML
+      <!doctype html>
+      <html lang="en"><head><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Status — #{h(d[:slug])}</title>
+      <style>
+        :root { color-scheme: dark; }
+        * { box-sizing: border-box; }
+        body { margin:0; background:#0e1117; color:#e6edf3;
+               font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+        .wrap { max-width: 980px; margin: 0 auto; padding: 28px 22px 60px; }
+        a { color:#58a6ff; text-decoration:none; } a:hover { text-decoration:underline; }
+        code { font-family: ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px;
+               background:#1b2230; padding:1px 5px; border-radius:5px; }
+        h1 { font-size:22px; margin:0 0 4px; }
+        h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:#8b949e;
+             margin:30px 0 12px; border-bottom:1px solid #21262d; padding-bottom:7px; }
+        .muted { color:#8b949e; font-size:12.5px; }
+        .sub { color:#8b949e; margin:0 0 18px; }
+        .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px;
+                font-weight:600; background:#1f6feb22; color:#79c0ff; border:1px solid #1f6feb55; }
+        .pill.heavy { background:#bb800922; color:#e3b341; border-color:#bb800955; }
+        .gates { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px; }
+        .gate { display:flex; gap:11px; align-items:flex-start; background:#161b22;
+                border:1px solid #21262d; border-radius:10px; padding:12px 14px; }
+        .gate .dot { width:10px; height:10px; border-radius:50%; margin-top:5px; flex:0 0 auto; }
+        .gate.ok .dot { background:#3fb950; box-shadow:0 0 0 3px #3fb95022; }
+        .gate.todo .dot { background:#484f58; }
+        .phase { background:#161b22; border:1px solid #21262d; border-radius:10px;
+                 padding:13px 16px; margin-bottom:10px; border-left:3px solid #484f58; }
+        .phase.done { border-left-color:#3fb950; }
+        .phase.wip  { border-left-color:#e3b341; }
+        .phead { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+        .pbadge { font-size:11px; font-weight:700; color:#8b949e; text-transform:uppercase;
+                  letter-spacing:.05em; margin-right:6px; }
+        .pcount { font-variant-numeric:tabular-nums; color:#8b949e; white-space:nowrap; }
+        .barwrap { font-family:ui-monospace,monospace; letter-spacing:-1px; color:#3fb950; margin-right:6px; }
+        ul.tasks { list-style:none; margin:11px 0 2px; padding:0; }
+        ul.tasks li { display:flex; gap:9px; align-items:baseline; padding:2px 0; color:#c9d1d9; }
+        ul.tasks li.todo { color:#8b949e; }
+        .tdot { width:7px; height:7px; border-radius:50%; background:#484f58; flex:0 0 auto; }
+        li.done .tdot { background:#3fb950; }
+        .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+        @media(max-width:680px){ .grid2{ grid-template-columns:1fr; } }
+        table.tbl { width:100%; border-collapse:collapse; }
+        table.tbl th { text-align:left; font-size:11px; text-transform:uppercase; color:#8b949e;
+                       border-bottom:1px solid #21262d; padding:5px 6px; }
+        table.tbl td { padding:4px 6px; border-bottom:1px solid #161b22; }
+        td.num { text-align:right; font-variant-numeric:tabular-nums; color:#8b949e; width:50px; }
+        .tag { font-size:10.5px; background:#21262d; color:#8b949e; padding:1px 6px;
+               border-radius:5px; text-transform:uppercase; letter-spacing:.04em; }
+        .chip { display:inline-block; background:#161b22; border:1px solid #21262d;
+                border-radius:7px; padding:3px 9px; margin:0 4px 6px 0; font-size:12.5px; }
+        ul.plain { padding-left:18px; } ul.plain li { margin:3px 0; }
+        .card { background:#161b22; border:1px solid #21262d; border-radius:10px; padding:14px 16px; }
+        .foot { margin-top:34px; color:#5c6370; font-size:11.5px; border-top:1px solid #21262d; padding-top:12px; }
+        .callout { background:#1f6feb14; border:1px solid #1f6feb44; border-radius:8px;
+                   padding:9px 12px; font-size:12.5px; color:#a5d6ff; margin-top:10px; }
+      </style></head>
+      <body><div class="wrap">
+        <h1>#{h(d[:slug])} <span class="pill #{(d[:lane] == 'HEAVY') ? 'heavy' : ''}">#{h(d[:lane] || 'lane ?')}</span></h1>
+        <p class="sub">Issue #{issue_link}#{o[:issue] && o[:issue][:title] ? " — #{h(o[:issue][:title])}" : ''}</p>
+
+        <h2>Pipeline gates</h2>
+        <div class="gates">
+          #{gate.call(d[:plan_present], 'Planning', "plan.md#{d[:spec_present] ? ' + spec.md' : ''} present · #{o[:runs]} run(s)")}
+          #{gate.call(o[:adversary_ran], 'Adversary review', o[:adversary_ran] ? h(o[:verdict] || 'ran') : 'not run')}
+          #{gate.call(o[:approval_recorded], 'Approval / integration branch', o[:approval_recorded] ? 'recorded' : 'pending')}
+          #{gate.call(d[:qa][:verdict] == 'READY', 'QA acceptance', d[:qa][:verdict] ? h(d[:qa][:verdict]) : 'not run')}
+        </div>
+        #{(o[:blockers].to_i.positive? || o[:concerns].to_i.positive?) ? "<div class=\"callout\">Adversary logged #{o[:blockers]} blocker mention(s) and #{o[:concerns]} concern mention(s) — see orchestration-log.md.</div>" : ''}
+
+        <h2>Phases &amp; tasks (#{d[:tasks][:done]}/#{d[:tasks][:total]})</h2>
+        #{d[:tasks][:phases].empty? ? '<p class="muted">No tasks.md parsed.</p>' : phases_html}
+
+        <h2>Pull requests</h2>
+        <div class="card">#{pr_html}</div>
+
+        <h2>Activity</h2>
+        #{a[:present] ? "<p class=\"muted\">#{a[:total]} logged tool calls in this feature's window.</p>" : '<p class="muted">No activity logged yet (hooks populate this as the run proceeds).</p>'}
+        <div class="grid2">
+          <div class="card"><strong>Top Bash</strong><table class="tbl"><tbody>#{bash_html}</tbody></table></div>
+          <div class="card"><strong>Top MCP tools</strong><table class="tbl"><tbody>#{mcp_html}</tbody></table></div>
+        </div>
+        <div class="card" style="margin-top:14px"><strong>Subagents spawned</strong><div style="margin-top:8px">#{subs_html}</div></div>
+
+        <div class="foot">
+          Generated #{h(d[:generated_at])} by <code>bin/claude-status</code> · read-only · regenerated on every turn &amp; subagent finish.
+          #{state_html}
+        </div>
+      </div></body></html>
+    HTML
+  end
+
+  # ---- entry -------------------------------------------------------------
+
+  def run(argv)
+    write = argv.delete("--write")
+    github = !argv.delete("--no-github")
+    argv.delete("--github")
+    slug_arg = argv.find { |a| !a.start_with?("-") }
+
+    root = proj_root
+    slug = detect_slug(root, slug_arg)
+    if slug.nil? || !Dir.exist?(File.join(root, "specs", slug))
+      warn "claude-status: no feature detected (looked for a feature/* branch or specs/* dir)."
+      return 0
+    end
+
+    data = build(root, slug, github)
+
+    if write
+      dir = File.join(root, "specs", slug, "status")
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, "status.html"), render_html(data))
+      File.write(File.join(dir, "status.json"), JSON.pretty_generate(data))
+    else
+      puts render_text(data)
+    end
+    0
+  end
+end
+
+# Guarded so specs can require this file and exercise the parsers directly.
+# Their absence is why four parsing bugs survived six features.
+if $PROGRAM_NAME == __FILE__
+  begin
+    exit ClaudeStatus.run(ARGV)
+  rescue StandardError => e
+    warn "claude-status: #{e.class}: #{e.message}"
+    exit 0
+  end
+end
