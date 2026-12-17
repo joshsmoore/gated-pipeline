@@ -146,7 +146,7 @@ module PlanReview
   def load_comments(path)
     return [[], []] unless path
 
-    list = JSON.parse(File.read(path))
+    list = JSON.parse(read_text(path))
     return [[], ["--comments must hold a JSON array"]] unless list.is_a?(Array)
 
     errors = []
@@ -178,14 +178,25 @@ module PlanReview
   def next_revision(review_dir)
     on_disk = Dir.glob(File.join(review_dir, "rev-*")).map { |p| p[/rev-(\d+)\z/, 1]&.to_i }.compact
     history_path = File.join(review_dir, "revisions.json")
-    recorded = File.file?(history_path) ? JSON.parse(File.read(history_path)).map { |h| h["revision"].to_i } : []
+    recorded = File.file?(history_path) ? JSON.parse(read_text(history_path)).map { |h| h["revision"].to_i } : []
     (on_disk + recorded).max.to_i + 1
+  end
+
+  # Every file is read as UTF-8 whatever the locale (a hook or CI shell often has
+  # none, which made Ruby read "…" as invalid US-ASCII and crash), and bytes that
+  # aren't UTF-8 are replaced rather than failing the render.
+  def read_text(path)
+    File.read(path, mode: "r:UTF-8").scrub
+  end
+
+  def utf8(text)
+    text.dup.force_encoding(Encoding::UTF_8).scrub
   end
 
   def read_sources(dir)
     SOURCES.each_with_object({}) do |name, h|
       path = File.join(dir, name)
-      h[name] = File.read(path) if File.file?(path)
+      h[name] = read_text(path) if File.file?(path)
     end
   end
 
@@ -199,7 +210,7 @@ module PlanReview
       File.write(a, old_text.to_s)
       File.write(b, new_text.to_s)
       out, = Open3.capture2("diff", "-u", "--label", "rev-prev/#{name}", "--label", "rev-this/#{name}", a, b)
-      out
+      utf8(out)
     end
   end
 
@@ -211,14 +222,16 @@ module PlanReview
   end
 
 
-  # Every revision with the diff that produced it, newest last.
-  def history_with_diffs(review_dir, history)
+  # Every revision with the diff that produced it, newest last. pending is
+  # {revision => sources} for a revision not yet written to disk.
+  def history_with_diffs(review_dir, history, pending = {})
     history.map do |entry|
       n = entry["revision"]
-      next entry.merge("diffs" => {}) unless Dir.exist?(File.join(review_dir, "rev-#{n}", "src"))
+      src = File.join(review_dir, "rev-#{n}", "src")
+      after = pending[n] || (Dir.exist?(src) ? read_sources(src) : nil)
+      next entry.merge("diffs" => {}) unless after
 
       prev = previous_revision(review_dir, n)
-      after = read_sources(File.join(review_dir, "rev-#{n}", "src"))
       entry.merge("diffs" => prev ? diffs(read_sources(File.join(review_dir, "rev-#{prev}", "src")), after) : {})
     end
   end
@@ -258,13 +271,13 @@ module PlanReview
     root = ENV["CLAUDE_PROJECT_DIR"] || Dir.pwd
     dir = File.join(root, "specs", opts[:slug])
     review_dir = File.join(dir, "plan-review")
-    return claim(review_dir, opts[:claim], opts[:force]) if opts[:claim]
-    return release(review_dir, opts[:release]) if opts[:release]
+    return locked(review_dir, wait: true) { claim(review_dir, opts[:claim], opts[:force]) } if opts[:claim]
+    return locked(review_dir, wait: true) { release(review_dir, opts[:release]) } if opts[:release]
 
     feature = File.join(dir, "acceptance.feature")
     abort_usage("#{feature} not found") unless File.file?(feature)
 
-    parsed = parse(File.read(feature))
+    parsed = parse(read_text(feature))
     errors = lint(parsed)
     unless errors.empty?
       warn "acceptance.feature failed lint:"
@@ -293,13 +306,20 @@ module PlanReview
            "until #{holder['expires']}); pass --lease <token> if it is yours, or ask the human"
       return 1
     end
+    locked(review_dir, wait: false) { publish(dir, opts[:slug], opts[:note], parsed, comments) }
+  end
+
+  # Run the block holding an exclusive lock on plan-review/.lock. Renders don't
+  # wait (a second one is a sign of two sessions at work); lease changes wait,
+  # because they are quick and must not interleave their read and write.
+  def locked(review_dir, wait:)
     FileUtils.mkdir_p(review_dir)
     File.open(File.join(review_dir, ".lock"), File::RDWR | File::CREAT) do |lock|
-      unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+      unless lock.flock(wait ? File::LOCK_EX : File::LOCK_EX | File::LOCK_NB)
         warn "plan-review: another plan-review is writing this feature's revision; try again"
         return 1
       end
-      publish(dir, opts[:slug], opts[:note], parsed, comments)
+      yield
     end
   end
 
@@ -314,7 +334,7 @@ module PlanReview
     path = lease_path(review_dir)
     return nil unless File.file?(path)
 
-    lease = JSON.parse(File.read(path))
+    lease = JSON.parse(read_text(path))
     Time.parse(lease["expires"]) > Time.now ? lease : nil
   rescue JSON::ParserError, ArgumentError, TypeError
     nil
@@ -347,28 +367,44 @@ module PlanReview
 
   # ---- finding each scenario's spec -----------------------------------------
 
-  # Spec files under dirs that changed since the merge base with base, committed
-  # or not. Only these can prove this feature's scenarios: ids restart at AC-1 in
-  # every feature, so an older feature's AC-1 spec elsewhere proves nothing here.
-  def changed_spec_files(root, base, dirs)
-    merge_base, ok = git(root, "merge-base", base, "HEAD")
-    raise "git merge-base #{base} HEAD failed" unless ok
-
-    diffed, = git(root, "diff", "--name-only", "--diff-filter=AMR", merge_base.strip, "--", *dirs)
-    untracked, = git(root, "ls-files", "--others", "--exclude-standard", "--", *dirs)
-    (diffed.split("\n") + untracked.split("\n")).uniq.select { |f| File.file?(File.join(root, f)) }.sort
+  # The lines this branch added to spec files under dirs since the merge base
+  # with base, committed or not, as {file => [line, ...]}; an untracked file
+  # counts whole. Only added lines can prove this feature's scenarios: ids
+  # restart at AC-1 in every feature, so an older feature's `AC-1` example
+  # elsewhere, or earlier in the same file, proves nothing here. Paths are
+  # relative to root even when root is below the git top level (a monorepo app).
+  def added_spec_lines(root, base, dirs)
+    merge_base = git!(root, "merge-base", base, "HEAD").strip
+    added = Hash.new { |h, k| h[k] = [] }
+    file = nil
+    git!(root, "diff", "--relative", "-U0", "--no-color", "--diff-filter=AMR", merge_base, "--", *dirs).each_line do |line|
+      if line.start_with?("+++ ")
+        file = line.chomp[%r{\A\+\+\+ (?:b/)?(.*)\z}, 1]
+        file = nil if file == "/dev/null"
+      elsif file && line.start_with?("+")
+        added[file] << line[1..-1]
+      end
+    end
+    git!(root, "ls-files", "--others", "--exclude-standard", "--", *dirs).split("\n").each do |f|
+      path = File.join(root, f)
+      added[f].concat(read_text(path).lines) if File.file?(path)
+    end
+    added
   end
 
-  def git(root, *args)
-    out, status = Open3.capture2("git", "-C", root, *args)
-    [out, status.success?]
+  def git!(root, *args)
+    out, err, status = Open3.capture3("git", "-C", root, *args)
+    raise "git #{args.first} failed: #{utf8(err).strip}" unless status.success?
+
+    utf8(out)
   end
 
   def find_specs(root, parsed, base, dirs)
-    files = changed_spec_files(root, base, dirs)
+    added = added_spec_lines(root, base, dirs)
+    files = added.keys.sort
     found = Hash.new { |h, k| h[k] = [] }
-    files.each do |f|
-      File.read(File.join(root, f)).scan(SPEC_ID_RE) { |(id)| found["AC-#{id}"] << f }
+    added.each do |f, lines|
+      lines.join.scan(SPEC_ID_RE) { |(id)| found["AC-#{id}"] << f }
     end
     rows = parsed["scenarios"].map do |s|
       s.slice("id", "priority", "layer", "name").merge("files" => found[s["id"]].uniq)
@@ -396,19 +432,31 @@ module PlanReview
     end
 
     history_path = File.join(review_dir, "revisions.json")
-    history = File.file?(history_path) ? JSON.parse(File.read(history_path)) : []
+    history = File.file?(history_path) ? JSON.parse(read_text(history_path)) : []
     history << { "revision" => revision, "at" => Time.now.utc.iso8601, "note" => note,
                  "changed" => changed.keys, "scenarios" => parsed["scenarios"].size }
     history.last["comments"] = comments unless comments.empty?
 
-    src = File.join(review_dir, "rev-#{revision}", "src")
-    FileUtils.mkdir_p(src)
-    current.each { |name, text| File.write(File.join(src, name), text) }
-    File.write(history_path, "#{JSON.pretty_generate(history)}\n")
+    # Build the page before writing anything: a render that fails must leave no
+    # snapshot or history entry behind, or every retry would see "nothing changed".
+    html = render(slug: slug, sources: current, parsed: parsed,
+                  history: history_with_diffs(review_dir, history, revision => current))
     page = File.join(review_dir, "index.html")
-    File.write(page, render(slug: slug, sources: current, history: history_with_diffs(review_dir, history), parsed: parsed))
+    src = File.join(review_dir, "rev-#{revision}", "src")
+    staging = "#{src}.tmp"
+    FileUtils.rm_rf(staging)
+    FileUtils.mkdir_p(staging)
+    current.each { |name, text| File.write(File.join(staging, name), text) }
+    write_atomic(page, html)
+    write_atomic(history_path, "#{JSON.pretty_generate(history)}\n")
+    File.rename(staging, src)
     puts JSON.generate({ revision: revision, page: page, changed: changed.keys, scenarios: parsed["scenarios"].size })
     0
+  end
+
+  def write_atomic(path, content)
+    File.write("#{path}.tmp", content)
+    File.rename("#{path}.tmp", path)
   end
 
   def abort_usage(msg)

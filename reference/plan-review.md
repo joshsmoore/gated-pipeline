@@ -145,7 +145,8 @@ the page until the next "process comments", which reads them all.
 `plan-review --claim <token>` takes the plan lease for a session; while it is held,
 a render must pass `--lease <token>`, and another session's claim is refused
 unless the human says to take over (`--force`). A lease lapses after two hours, and
-`--release <token>` gives it back at approval. Rendering also takes an exclusive
+`--release <token>` gives it back at every approval stop, so a new session can
+claim it to process comments. Rendering also takes an exclusive
 lock on `plan-review/.lock`. Revision numbers are never reused, even if a
 revision's snapshot is deleted. Keep `lease.json` and `.lock` out of commits.
 
@@ -158,9 +159,12 @@ features' specs. Use:
 plan-review --slug <slug> --find-specs --base origin/<default> --spec-dirs spec/system,spec/requests
 ```
 
-It searches only spec files changed since the merge base with `--base`
-(committed or not), matches the id exactly (`AC-1` is not `MAC-1`, `AC-12` or
-`AC-1a`), and prints each scenario's files and the ids with none (`missing`).
+It looks only at the lines this branch added to spec files since the merge base
+with `--base` (committed or not; an untracked file counts whole), so an older
+feature's `AC-1` example in the same file doesn't count. It matches the id
+exactly (`AC-1` is not `MAC-1`, `AC-12` or `AC-1a`), works when the project sits
+below the git top level, fails loudly on a git error, and prints each scenario's
+files and the ids with none (`missing`).
 
 Other uses:
 - `plan-review --slug <slug> --lint`: check the Gherkin only.

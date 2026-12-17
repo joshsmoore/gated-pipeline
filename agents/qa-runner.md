@@ -55,9 +55,11 @@ one, blocks the commit; if it is `none`, nothing does, so don't). Text evidence
   `plan.md` + the issue text, each as "do X → observe Y" with a priority, and say
   in the report that no acceptance contract existed.
 - Re-drive every entry in the profile's **Critical flows** that the feature
-  touches: add each such flow's journey as a scenario (P1 unless the profile says
-  otherwise). If **Critical flows** is `none`, drive only the feature's own
-  criteria.
+  touches: add each such flow's journey as a **critical-flow scenario** (P1 unless
+  the profile says otherwise). It has no `@AC` id, so step 4 does not apply to it:
+  it is driven live in step 5 and must pass, and the specs its profile entry names
+  are checked in step 6. If **Critical flows** is `none`, drive only the feature's
+  own criteria.
 
 ### 2. Sanity-map to the diff
 - `git diff <default>...HEAD --stat` (Bash) to see what actually shipped. Confirm
@@ -141,9 +143,9 @@ Write `specs/<NNN>-<slug>/QA-REPORT.md` containing:
 - **Coverage gaps** — P1 scenarios with no automated spec, and any missing spec a
   touched **Critical flows** entry names.
 - **Known-red / flaky** — anything excluded from the verdict and why.
-- **Verdict** — `READY` when every scenario has a full-stack spec that passed
-  (or is `FLAKE`: a listed known flake, red twice) and passed its live drive, and
-  no blocker was found above. Otherwise `BLOCKERS`,
+- **Verdict** — `READY` when every `@AC` scenario has a full-stack spec that
+  passed (or is `FLAKE`: a listed known flake, red twice), every scenario (`@AC`
+  and critical-flow) passed its live drive, and no blocker was found above. Otherwise `BLOCKERS`,
   with the blocking list. Advisory coverage gaps don't block. (Older features with
   no `acceptance.feature`: `READY` when all P1 scenarios pass, as before.) The
   verdict is decided by this rule, not by the dispatching prompt, and once written

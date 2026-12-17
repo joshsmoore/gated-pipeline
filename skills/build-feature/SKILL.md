@@ -30,14 +30,19 @@ command inside the stack** when that is set).
 
 ## 1. Preconditions (STOP if unmet)
 - On `feature/<NNN>-<slug>`, in its worktree, working tree clean.
-- `specs/<NNN>-<slug>/plan.md` and `acceptance.feature` exist, and `claude-status
-  <slug>` shows the lane as SKELETON with approval recorded. The approved
-  `plan_revision` must be the latest in `plan-review/revisions.json`: if a later
-  revision exists, it was never approved, so STOP and send the human back to
-  `/plan-issue`.
-- List the scenarios with `${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug
-  <NNN>-<slug> --scenarios`. They are what this build must make true, and each one
-  needs a full-stack spec (`${CLAUDE_PLUGIN_ROOT}/reference/plan-review.md`).
+- `specs/<NNN>-<slug>/plan.md` exists, and `claude-status <slug>` shows the lane
+  as SKELETON with approval recorded. When `plan-review/revisions.json` exists, the
+  approved `plan_revision` must be the latest in it: if a later revision exists,
+  it was never approved, so STOP and send the human back to `/plan-issue`.
+- If `acceptance.feature` exists, list the scenarios with
+  `${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --scenarios`. They
+  are what this build must make true, and each one needs a full-stack spec
+  (`${CLAUDE_PLUGIN_ROOT}/reference/plan-review.md`).
+- **A feature approved before `acceptance.feature` existed** has none. Build it
+  as approved: take acceptance from `plan.md` (and `spec.md` if present), skip the
+  acceptance gate in §4 and the PR's Acceptance table, and say so in the PR body.
+  Don't write an `acceptance.feature` after the fact: that would be an unapproved
+  plan change.
 - Stack is up (the profile's **Commands → Boot the dev stack**). Resolve the URL
   with **Commands → Resolve the app's base URL**; never assume a fixed port. If Boot
   is `none`, say so: the Gate 5 smoke drive will be skipped.

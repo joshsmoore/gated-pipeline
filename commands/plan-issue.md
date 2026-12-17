@@ -229,8 +229,10 @@ spec file and what it asserts.
 ## 5b. Render the revision
 **Hold the plan lease.** Only one session may edit this feature's plan sources
 and render its revisions at a time: two sessions once did, and one froze a
-revision while the other was half-way through its edits. The first time this
-session is about to render (or, in §6b, edit), make a token and claim the lease:
+revision while the other was half-way through its edits. Before this session
+edits the sources or renders (here, in §6b, or after a change request), claim the
+lease. It is given back at every HALT (§6), so another session can take over
+between rounds. Make the token once per session:
 ```bash
 openssl rand -hex 4   # once per session: this is <token>
 ${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --claim <token>
@@ -238,8 +240,8 @@ ${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --claim <token>
 Shell variables don't last from one command to the next, so remember the token's
 value and write it literally in every later call.
 If the claim is refused, another session holds the plan. STOP and tell the human;
-take it over (`--claim <token> --force`) only if they say so. The lease lapses
-after two hours, and §7 gives it back.
+take it over (`--claim <token> --force`) only if they say so. A lease left by a
+session that died lapses after two hours.
 
 Once the blockers are folded in, render the sources as the next revision:
 ```bash
@@ -292,6 +294,10 @@ the detail:
 5. **Open questions**: each one, with the proposed answer, so the human can answer
    them in the reply.
 6. **Links** — the run-log and `plan.md`/`tasks.md` paths.
+
+Before stopping, give the plan lease back (`${CLAUDE_PLUGIN_ROOT}/bin/plan-review
+--slug <NNN>-<slug> --release <token>`): whichever session handles the human's
+answer or comments, this one or a new one, claims it again first.
 
 Then STOP and end the turn with an explicit ask: *"Approve revision <N>, comment
 on the page (then say 'process comments' or re-run `/plan-issue <issue#>

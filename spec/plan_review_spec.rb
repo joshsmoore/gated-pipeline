@@ -5,6 +5,8 @@ require "tmpdir"
 require "json"
 require "fileutils"
 require "stringio"
+require "open3"
+require "rbconfig"
 
 # bin/plan-review freezes each plan round as a numbered revision and renders it
 # with a diff against the round before, so the human reviews changes, not rereads.
@@ -268,7 +270,7 @@ RSpec.describe PlanReview do
         git("config", "user.email", "t@example.com")
         git("config", "user.name", "t")
         FileUtils.mkdir_p(File.join(root, "spec", "system"))
-        File.write(File.join(root, "spec", "system", "old_spec.rb"), 'it "AC-1: an older feature" do end')
+        File.write(File.join(root, "spec", "system", "old_spec.rb"), "it \"AC-1: an older feature\" do end\n")
         git("add", "-A")
         git("commit", "-q", "-m", "base")
         git("checkout", "-q", "-b", "feature")
@@ -287,10 +289,56 @@ RSpec.describe PlanReview do
           .to eq([["AC-1", ["spec/system/export_spec.rb"]], ["AC-2", ["spec/system/retry_spec.rb"]]])
       end
 
+      it "does not count an older feature's example in a file this branch extended" do
+        File.open(File.join(root, "spec", "system", "old_spec.rb"), "a") { |f| f.write("\nit \"AC-2: retries\" do end\n") }
+        expect(found["missing"]).to eq(%w[AC-1])
+      end
+
+      it "works when the project is below the git top level" do
+        app = File.join(root, "web")
+        FileUtils.mkdir_p(File.join(app, "specs", "099-x"))
+        FileUtils.cp(File.join(dir, "acceptance.feature"), File.join(app, "specs", "099-x"))
+        FileUtils.mkdir_p(File.join(app, "spec", "system"))
+        File.write(File.join(app, "spec", "system", "export_spec.rb"), 'it "AC-1: exports" do end')
+        git("add", "-A")
+        git("commit", "-q", "-m", "app spec")
+        ENV["CLAUDE_PROJECT_DIR"] = app
+        expect(found["missing"]).to eq(%w[AC-2])
+      end
+
+      it "fails loudly when git cannot diff against the base" do
+        expect { expect(described_class.run(["--slug", "099-x", "--find-specs", "--base", "nope", "--spec-dirs", "spec/system"])).to eq(2) }
+          .to output(/git merge-base failed/).to_stderr
+      end
+
       it "matches the id exactly" do
         File.write(File.join(root, "spec", "system", "x_spec.rb"), 'it "MAC-1, AC-12 and AC-2a" do end')
         expect(found["missing"]).to eq(%w[AC-1 AC-2])
       end
+    end
+
+    it "renders a source holding bytes that are not UTF-8" do
+      File.binwrite(File.join(dir, "plan.md"), "caf\xE9\n".b)
+      publish("first draft")
+      expect(File.read(File.join(review, "index.html"), mode: "r:UTF-8")).to include("caf\uFFFD")
+    end
+
+    it "leaves no snapshot or history behind when the page fails to render" do
+      allow(described_class).to receive(:render).and_raise("boom")
+      expect { described_class.run(["--slug", "099-x", "--note", "n"]) }.to raise_error("boom")
+      expect(Dir.exist?(File.join(review, "rev-1", "src")) || File.exist?(File.join(review, "revisions.json"))).to be(false)
+      allow(described_class).to receive(:render).and_call_original
+      publish("again")
+      expect(File).to exist(File.join(review, "index.html"))
+    end
+
+    it "reads non-ASCII Gherkin when the shell has no locale" do
+      File.write(File.join(dir, "acceptance.feature"), feature.sub("a PDF downloads", "I see \"Preparing your PDF…\""), mode: "w:UTF-8")
+      script = File.expand_path("../bin/plan-review", __dir__)
+      env = { "PATH" => ENV["PATH"], "HOME" => ENV["HOME"], "CLAUDE_PROJECT_DIR" => root }
+      out, err, status = Open3.capture3(env, RbConfig.ruby, script, "--slug", "099-x", "--scenarios", unsetenv_others: true)
+      expect([status.exitstatus, err]).to eq([0, ""])
+      expect(JSON.parse(out).size).to eq(2)
     end
 
     it "refuses a revision in which nothing changed" do
