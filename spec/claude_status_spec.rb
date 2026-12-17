@@ -238,6 +238,17 @@ RSpec.describe ClaudeStatus do
     end
   end
 
+  describe ".latest_plan_revision" do
+    it "skips a revision whose snapshot never landed" do
+      base = Dir.mktmpdir
+      review = File.join(base, "plan-review")
+      FileUtils.mkdir_p(File.join(review, "rev-2", "src"))
+      File.write(File.join(review, "revisions.json"),
+                 JSON.generate([{ "revision" => 1 }, { "revision" => 2 }, { "revision" => 3 }]))
+      expect(described_class.latest_plan_revision(base)).to eq(2)
+    end
+  end
+
   describe ".revision_warning" do
     def warning(approved, latest, recorded: true)
       described_class.revision_warning({ approval_recorded: recorded, approved_revision: approved }, latest)

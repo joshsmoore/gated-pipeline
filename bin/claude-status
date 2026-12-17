@@ -407,8 +407,14 @@ module ClaudeStatus
   # Approval names a revision; a newer one than that was never approved, and
   # building on it is the 031/039/054 failure this is here to show.
   def latest_plan_revision(base)
+    # Only a revision whose snapshot exists counts: one withdrawn, or whose
+    # render died before its snapshot landed, was never on the page to approve
+    # (bin/plan-review's previous_revision skips it the same way).
     history = read_json(File.join(base, "plan-review", "revisions.json"))
-    history.is_a?(Array) ? history.map { |h| as_int(h.is_a?(Hash) ? h["revision"] : nil) }.compact.max : nil
+    return nil unless history.is_a?(Array)
+
+    history.map { |h| as_int(h.is_a?(Hash) ? h["revision"] : nil) }.compact
+           .select { |n| File.directory?(File.join(base, "plan-review", "rev-#{n}", "src")) }.max
   end
 
   # A revision stated by a model can arrive as "3"; read it as 3, and anything

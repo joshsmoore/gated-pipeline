@@ -104,10 +104,14 @@ RSpec.describe PlanReview do
       GHERKIN
     end
 
+    it "lets a scenario's own priority win over an inherited one" do
+      expect(described_class.parse(text)["scenarios"].last["priority"]).to eq("P1")
+    end
+
     it "gives each scenario its Feature's and Rule's tags" do
       expect(described_class.parse(text)["scenarios"].map { |sc| sc.slice("id", "priority", "layer") })
         .to eq([{ "id" => "AC-1", "priority" => "P2", "layer" => "non-ui" },
-                { "id" => "AC-2", "priority" => "P2", "layer" => "ui" }])
+                { "id" => "AC-2", "priority" => "P1", "layer" => "ui" }])
     end
 
     it "flags an id on a Rule, where it can't name one scenario" do
@@ -447,6 +451,18 @@ RSpec.describe PlanReview do
         described_class.run(["--slug", "099-x", "--find-specs", "--base", base_sha, "--spec-dirs", "spec/system"])
         $stdout = STDOUT
         expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
+      end
+
+      it "does not count an older example cut into a new, uncommitted file" do
+        File.write(File.join(root, "spec", "system", "old_spec.rb"), "x = 1\n")
+        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: an older feature\" do end\n")
+        expect(found["missing"]).to eq(%w[AC-1 AC-2])
+      end
+
+      it "still counts a new example next to an older one with the same id" do
+        File.write(File.join(root, "spec", "system", "old_spec.rb"),
+                   "it \"AC-1: an older feature\" do end\nit \"AC-1: exports\" do end\n")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/old_spec.rb"])
       end
 
       it "does not count an older example this branch only reworded" do

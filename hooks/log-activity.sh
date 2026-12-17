@@ -37,6 +37,23 @@ if [ -z "$slug" ] || [ ! -d "$proj/specs/$slug" ]; then
   [ -n "$cand" ] && slug=$(basename "$cand")
 fi
 
+# A session that has cd'd into the feature's worktree (.claude/worktrees/<slug>)
+# writes there: claude-status reads the checkout that holds the feature, the
+# current directory first, so the log has to follow it.
+cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)
+if [ -n "$cwd" ] && [ "$cwd" != "$proj" ] && [ -d "$cwd/specs" ]; then
+  wbranch=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  wslug=""
+  case "$wbranch" in
+    feature/*) wslug="${wbranch#feature/}" ;;
+    phase/*)   tmp="${wbranch#phase/}"; wslug="${tmp%-p[0-9]*}" ;;
+  esac
+  if [ -n "$wslug" ] && [ -d "$cwd/specs/$wslug" ]; then
+    proj="$cwd"
+    slug="$wslug"
+  fi
+fi
+
 # ---- choose log file ----
 if [ -n "$slug" ] && [ -d "$proj/specs/$slug" ]; then
   dir="$proj/specs/$slug/status"

@@ -125,8 +125,10 @@ module PlanReview
         misplaced.concat(pending_tags.grep(ID_RE).map { |t| "#{t} on a Rule (line #{lineno})" })
         pending_tags = []
       elsif (m = SCENARIO_RE.match(line))
-        tags = (feature_tags + rule_tags + pending_tags).uniq
-        current = { "name" => m[2], "line" => lineno, "tags" => tags, "own_tags" => pending_tags, "steps" => [] }
+        # Ordered most specific first, so a scenario's own @P1 wins over a @P3
+        # inherited from its Rule or Feature.
+        current = { "name" => m[2], "line" => lineno, "own_tags" => pending_tags.dup,
+                    "inherited" => rule_tags + feature_tags, "steps" => [] }
         scenarios << current
         outline = current
         pending_tags = []
@@ -134,7 +136,7 @@ module PlanReview
         # An Examples block's tags apply to the outline above it (Gherkin gives
         # them to the scenarios its rows generate); an id there names nothing.
         misplaced.concat(pending_tags.grep(ID_RE).map { |t| "#{t} on an Examples block (line #{lineno})" })
-        outline["tags"] |= pending_tags.reject { |t| ID_RE.match?(t) } if outline
+        outline["own_tags"] |= pending_tags.reject { |t| ID_RE.match?(t) } if outline
         pending_tags = []
         current = nil
       elsif line =~ /\ABackground:/
@@ -147,7 +149,9 @@ module PlanReview
     end
     scenarios.each do |s|
       # An id names one scenario, so it is never inherited from a Feature or Rule.
-      s["id"] = s.delete("own_tags").find { |t| ID_RE.match?(t) }&.delete_prefix("@")
+      own = s.delete("own_tags")
+      s["tags"] = (own + s.delete("inherited")).uniq
+      s["id"] = own.find { |t| ID_RE.match?(t) }&.delete_prefix("@")
       s["priority"] = s["tags"].find { |t| PRIORITY_RE.match?(t) }&.delete_prefix("@")
       s["layer"] = s["tags"].include?("@non-ui") ? "non-ui" : "ui"
     end
@@ -434,34 +438,71 @@ module PlanReview
   # Which ids each spec file gained on this branch: {file => [id, ...]}.
   #
   # Ids restart at AC-1 in every feature, so only an id this branch added can
-  # prove this feature's scenarios. For each spec file under dirs that changed
-  # since the merge base with base (committed or not, renames followed across the
-  # whole tree), count each id's occurrences at the merge base (under the file's
-  # old name) and now; only ids whose count went up are new. A reworded or moved
-  # older example keeps its count, so it doesn't count. Paths are relative to
-  # root even when root is below the git top level (a monorepo app).
+  # prove this feature's scenarios. An id is new when it occurs more often in the
+  # spec dirs now (committed or not) than it did at the merge base with base in
+  # the spec dirs plus every file this branch moved in or deleted anywhere. So an
+  # older example that was reworded, moved, or cut from one file and pasted into
+  # a new one (which git may not see as a rename) keeps its count and doesn't
+  # count. Each new id is then credited to the changed files whose own count of
+  # it went up. Paths are relative to root even below the git top level.
   def new_ids_by_file(root, base, dirs)
     merge_base = git!(root, "merge-base", base, "HEAD").strip
     top = git!(root, "rev-parse", "--show-toplevel").strip
     prefix = git!(root, "rev-parse", "--show-prefix").strip # root's path below top, "" or "web/"
-    # The diff runs from the top level with no --relative, so a rename from
-    # outside root into it is still a rename. Paths are then made relative to
-    # root; old ones keep their top-level path, which is how git show reads them.
+    # From the top level with no --relative, so a move into root from outside it
+    # is still a rename; old paths stay top-relative, which is how git reads them.
     pairs = {}
-    git!(top, "diff", "--no-ext-diff", "--name-status", "--find-renames", "--diff-filter=AMR", merge_base).each_line do |line|
+    gone = []
+    git!(top, "diff", "--no-ext-diff", "--name-status", "--find-renames", "--diff-filter=AMRD", merge_base).each_line do |line|
       status, *paths = line.chomp.split("\t")
-      next if paths.empty? || !paths.last.start_with?(prefix)
+      next if paths.empty?
+
+      gone << paths.first if status.start_with?("R", "D")
+      next if status == "D" || !paths.last.start_with?(prefix)
 
       pairs[paths.last.delete_prefix(prefix)] = status.start_with?("A") ? nil : paths.first
     end
     git!(root, "ls-files", "--others", "--exclude-standard").split("\n").each { |f| pairs[f] = nil }
     pairs.select! { |new, _| in_dirs?(new, dirs) && File.file?(File.join(root, new)) }
+
+    specs = dirs.map { |d| d.empty? ? "." : d }
+    base_paths = git!(top, "ls-tree", "-r", "--name-only", merge_base, "--",
+                      *specs.map { |d| d == "." ? (prefix.empty? ? "." : prefix) : "#{prefix}#{d}" }).split("\n")
+    base_texts = blobs_at(top, merge_base, (base_paths + gone + pairs.values.compact).uniq)
+    before_total = count_ids(base_paths.|(gone).map { |f| base_texts[f] }.join("\n"))
+    current = git!(root, "ls-files", "--cached", "--others", "--exclude-standard", "--", *specs).split("\n").uniq
+    now_total = count_ids(current.select { |f| File.file?(File.join(root, f)) }
+                                 .map { |f| read_text(File.join(root, f)) }.join("\n"))
+    new_ids = now_total.select { |id, n| n > before_total[id] }.keys
+
     pairs.each_with_object({}) do |(new, old), out|
-      before = old ? count_ids(git!(top, "show", "#{merge_base}:#{old}")) : Hash.new(0)
+      before = count_ids(old ? base_texts[old].to_s : "")
       now = count_ids(read_text(File.join(root, new)))
-      gained = now.select { |id, n| n > before[id] }.keys
-      out[new] = gained
+      out[new] = now.select { |id, n| n > before[id] && new_ids.include?(id) }.keys
     end
+  end
+
+  # The text of each path at commit, read in one git call: {path => text}.
+  def blobs_at(top, commit, paths)
+    return {} if paths.empty?
+
+    input = paths.map { |f| "#{commit}:#{f}\n" }.join
+    out, status = Open3.capture2("git", "-C", top, "cat-file", "--batch", stdin_data: input, binmode: true)
+    raise "git cat-file failed" unless status.success?
+
+    texts = {}
+    pos = 0
+    paths.each do |f|
+      nl = out.index("\n", pos)
+      header = out[pos...nl]
+      pos = nl + 1
+      next if header.end_with?(" missing")
+
+      size = header.split(" ")[2].to_i
+      texts[f] = utf8(out.byteslice(pos, size))
+      pos += size + 1
+    end
+    texts
   end
 
   def count_ids(text)
@@ -671,8 +712,8 @@ module PlanReview
       };
 
       const history = () => D.history.slice().reverse().map(h =>
-        '<div class="rev"><h3>Rev ' + h.revision + (h === last ? ' <span class="pill p1">current</span>' : "") + '</h3><div><div>' + esc(h.note) + '</div><div class="muted">' + esc(h.at.replace("T", " ").replace("Z", " UTC")) +
-        " · " + h.scenarios + " scenarios · " + (h.missing ? "snapshot withdrawn, no diff" : h.base == null ? "first draft" : "changed since rev " + h.base + ": " + esc((h.changed || []).join(", ") || "nothing")) + "</div>" +
+        '<div class="rev"><h3>Rev ' + esc(h.revision) + (h === last ? ' <span class="pill p1">current</span>' : "") + '</h3><div><div>' + esc(h.note) + '</div><div class="muted">' + esc(h.at.replace("T", " ").replace("Z", " UTC")) +
+        " · " + esc(h.scenarios) + " scenarios · " + (h.missing ? "snapshot withdrawn, no diff" : h.base == null ? "first draft" : "changed since rev " + esc(h.base) + ": " + esc((h.changed || []).join(", ") || "nothing")) + "</div>" +
         commentsHtml(h.comments) + (h.base != null ? diffsHtml(h.diffs, false) : "") + "</div></div>").join('<hr style="border:0;border-top:1px solid var(--line);margin:18px 0">');
 
       const sections = [];
