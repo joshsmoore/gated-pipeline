@@ -238,6 +238,16 @@ RSpec.describe ClaudeStatus do
     end
   end
 
+  describe ".detect_slug without the fallback" do
+    it "names only the feature the branch names" do
+      dir = Dir.mktmpdir
+      system("git", "-C", dir, "init", "-q", "-b", "feature/002-new", out: File::NULL)
+      FileUtils.mkdir_p(File.join(dir, "specs", "001-old"))
+      expect(described_class.detect_slug(dir, nil, fallback: false)).to be_nil
+      expect(described_class.detect_slug(dir, nil)).to eq("001-old")
+    end
+  end
+
   describe ".latest_plan_revision" do
     it "skips a revision whose snapshot never landed" do
       base = Dir.mktmpdir

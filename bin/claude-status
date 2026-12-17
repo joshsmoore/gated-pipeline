@@ -37,7 +37,7 @@ module ClaudeStatus
 
   # ---- feature detection -------------------------------------------------
 
-  def detect_slug(root, arg)
+  def detect_slug(root, arg, fallback: true)
     return arg if arg && !arg.empty?
 
     branch = `git -C #{shq(root)} rev-parse --abbrev-ref HEAD 2>/dev/null`.strip
@@ -51,6 +51,8 @@ module ClaudeStatus
     end
 
     # fallback: most-recently-modified specs subdir
+    return nil unless fallback
+
     dirs = Dir.glob(File.join(root, "specs", "*")).select { |d| File.directory?(d) }
     dirs.max_by { |d| File.mtime(d) }&.then { |d| File.basename(d) }
   end
@@ -742,7 +744,9 @@ module ClaudeStatus
     root = proj_root
     cwd = Dir.pwd
     slug = slug_arg && !slug_arg.empty? ? slug_arg : nil
-    slug ||= detect_slug(cwd, nil) if cwd != root && Dir.exist?(File.join(cwd, "specs"))
+    # From the current directory, only a slug its branch names: the newest
+    # specs/* dir there may be another, older feature.
+    slug ||= detect_slug(cwd, nil, fallback: false) if cwd != root && Dir.exist?(File.join(cwd, "specs"))
     slug ||= detect_slug(root, nil)
     root = cwd if slug && Dir.exist?(File.join(cwd, "specs", slug))
     if slug.nil? || !Dir.exist?(File.join(root, "specs", slug))

@@ -465,6 +465,32 @@ RSpec.describe PlanReview do
         expect(found["scenarios"].first["files"]).to eq(["spec/system/old_spec.rb"])
       end
 
+      it "counts a new example even when the branch deletes an older one with the same id" do
+        FileUtils.rm(File.join(root, "spec", "system", "old_spec.rb"))
+        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: exports\" do end\n")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
+      end
+
+      it "ignores changes outside the spec dirs" do
+        File.write(File.join(root, "notes.md"), "AC-1 is old\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "notes")
+        git("mv", "notes.md", "notes2.md")
+        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: exports\" do end\n")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
+      end
+
+      it "never counts the feature's own planning files as specs" do
+        File.write(File.join(dir, "design.md"), "AC-1 and AC-2 are covered by this design\n")
+        FileUtils.mkdir_p(File.join(dir, "plan-review", "rev-1", "src"))
+        File.write(File.join(dir, "plan-review", "rev-1", "src", "acceptance.feature"), "@AC-1\n@AC-2\n")
+        out = StringIO.new
+        $stdout = out
+        described_class.run(["--slug", "099-x", "--find-specs", "--base", "main", "--spec-dirs", "."])
+        $stdout = STDOUT
+        expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
+      end
+
       it "does not count an older example this branch only reworded" do
         File.write(File.join(root, "spec", "system", "old_spec.rb"), "it \"AC-1: an older feature, reworded\" do end\n")
         git("add", "-A")

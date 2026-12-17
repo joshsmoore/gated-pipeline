@@ -437,14 +437,14 @@ module PlanReview
 
   # Which ids each spec file gained on this branch: {file => [id, ...]}.
   #
-  # Ids restart at AC-1 in every feature, so only an id this branch added can
-  # prove this feature's scenarios. An id is new when it occurs more often in the
-  # spec dirs now (committed or not) than it did at the merge base with base in
-  # the spec dirs plus every file this branch moved in or deleted anywhere. So an
-  # older example that was reworded, moved, or cut from one file and pasted into
-  # a new one (which git may not see as a rename) keeps its count and doesn't
-  # count. Each new id is then credited to the changed files whose own count of
-  # it went up. Paths are relative to root even below the git top level.
+  # Ids restart at AC-1 in every feature, so only an example this branch wrote
+  # can prove this feature's scenarios. A file is credited with an id when the
+  # file's count of it went up since the merge base with base (committed or not;
+  # renames followed, so a moved file is compared with its old self) and at
+  # least one added line holding it is not a copy of a line removed from the
+  # spec dirs. A reworded older example keeps its file's count; one moved, or
+  # cut into a new file, reappears as the line it was. Changes outside the spec
+  # dirs never matter, and planning files (specs/<feature>/) are never specs.
   def new_ids_by_file(root, base, dirs)
     merge_base = git!(root, "merge-base", base, "HEAD").strip
     top = git!(root, "rev-parse", "--show-toplevel").strip
@@ -452,33 +452,59 @@ module PlanReview
     # From the top level with no --relative, so a move into root from outside it
     # is still a rename; old paths stay top-relative, which is how git reads them.
     pairs = {}
-    gone = []
+    deleted = []
     git!(top, "diff", "--no-ext-diff", "--name-status", "--find-renames", "--diff-filter=AMRD", merge_base).each_line do |line|
       status, *paths = line.chomp.split("\t")
-      next if paths.empty?
+      next if paths.empty? || !paths.last.start_with?(prefix)
 
-      gone << paths.first if status.start_with?("R", "D")
-      next if status == "D" || !paths.last.start_with?(prefix)
-
-      pairs[paths.last.delete_prefix(prefix)] = status.start_with?("A") ? nil : paths.first
+      path = paths.last.delete_prefix(prefix)
+      if status == "D"
+        deleted << paths.last if in_dirs?(path, dirs)
+      else
+        pairs[path] = status.start_with?("A") ? nil : paths.first
+      end
     end
     git!(root, "ls-files", "--others", "--exclude-standard").split("\n").each { |f| pairs[f] = nil }
-    pairs.select! { |new, _| in_dirs?(new, dirs) && File.file?(File.join(root, new)) }
+    planning = planning_dirs(root)
+    pairs.select! do |new, _|
+      in_dirs?(new, dirs) && planning.none? { |d| new.start_with?(d) } && File.file?(File.join(root, new))
+    end
 
-    specs = dirs.map { |d| d.empty? ? "." : d }
-    base_paths = git!(top, "ls-tree", "-r", "--name-only", merge_base, "--",
-                      *specs.map { |d| d == "." ? (prefix.empty? ? "." : prefix) : "#{prefix}#{d}" }).split("\n")
-    base_texts = blobs_at(top, merge_base, (base_paths + gone + pairs.values.compact).uniq)
-    before_total = count_ids(base_paths.|(gone).map { |f| base_texts[f] }.join("\n"))
-    current = git!(root, "ls-files", "--cached", "--others", "--exclude-standard", "--", *specs).split("\n").uniq
-    now_total = count_ids(current.select { |f| File.file?(File.join(root, f)) }
-                                 .map { |f| read_text(File.join(root, f)) }.join("\n"))
-    new_ids = now_total.select { |id, n| n > before_total[id] }.keys
+    base_texts = blobs_at(top, merge_base, (pairs.values.compact + deleted).uniq)
+    removed = Hash.new(0) # id-bearing lines taken out of the spec dirs
+    deleted.each { |f| id_lines(base_texts[f].to_s).each { |l| removed[l] += 1 } }
+    changes = pairs.map do |new, old|
+      before = id_lines(old ? base_texts[old].to_s : "")
+      now = id_lines(read_text(File.join(root, new)))
+      gone_here = tally(before)
+      now.each { |l| gone_here[l] -= 1 }
+      gone_here.each { |l, n| removed[l] += n if n.positive? }
+      [new, before, now]
+    end
 
-    pairs.each_with_object({}) do |(new, old), out|
-      before = count_ids(old ? base_texts[old].to_s : "")
-      now = count_ids(read_text(File.join(root, new)))
-      out[new] = now.select { |id, n| n > before[id] && new_ids.include?(id) }.keys
+    changes.each_with_object({}) do |(new, before, now), out|
+      kept = tally(before)
+      fresh = now.reject { |l| kept[l].positive? && (kept[l] -= 1) >= 0 }
+      grew = count_ids(now.join("\n")).select { |id, n| n > count_ids(before.join("\n"))[id] }.keys
+      written = fresh.reject { |l| removed[l].positive? && (removed[l] -= 1) >= 0 }
+      out[new] = grew.select { |id| written.any? { |l| l.scan(SPEC_ID_RE).flatten.include?(id.delete_prefix("AC-")) } }
+    end
+  end
+
+  # The lines of text that carry an id, whitespace-trimmed.
+  def id_lines(text)
+    text.each_line.map(&:strip).select { |l| SPEC_ID_RE.match?(l) }
+  end
+
+  def tally(lines)
+    lines.each_with_object(Hash.new(0)) { |l, h| h[l] += 1 }
+  end
+
+  # Feature dirs (specs/<feature>/, as root-relative "specs/x/"): their
+  # acceptance.feature, design and revisions carry ids but prove nothing.
+  def planning_dirs(root)
+    Dir.glob("specs/*/", base: root).select do |d|
+      %w[acceptance.feature plan-review spec.md plan.md tasks.md].any? { |f| File.exist?(File.join(root, d, f)) }
     end
   end
 

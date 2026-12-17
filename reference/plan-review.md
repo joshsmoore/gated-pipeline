@@ -161,11 +161,13 @@ features' specs. Use:
 plan-review --slug <slug> --find-specs --base origin/<default> --spec-dirs spec/system,spec/requests
 ```
 
-An id is this feature's when it occurs more often in the spec dirs now (committed
-or not) than at the merge base with `--base`, counting there the spec dirs plus
-every file the branch moved in or deleted. Each new id is credited to the changed
-files whose own count of it went up. An older feature's `AC-1` example, reworded,
-moved, or cut into a new file, doesn't count. It matches the id
+A spec file is credited with an id when its count of that id went up since the
+merge base with `--base` (committed or not; a moved file is compared with its old
+self) and at least one added line holding it is not a copy of a line removed from
+the spec dirs. So an older feature's `AC-1` example, reworded in place, moved, or
+cut into a new file, doesn't count, while a new example does even if the branch
+deleted an old one. Changes outside the spec dirs don't matter, and feature dirs
+under `specs/` are never treated as specs. It matches the id
 exactly (`AC-1` is not `MAC-1`, `AC-12` or `AC-1a`), works when the project sits
 below the git top level, fails loudly on a git error, and prints each scenario's
 files and the ids with none (`missing`).
