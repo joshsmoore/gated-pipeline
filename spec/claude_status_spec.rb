@@ -325,5 +325,25 @@ RSpec.describe ClaudeStatus do
         expect(described_class.render_html(data)).to include("001-demo")
       end
     end
+
+    context "when a revision newer than the approved one exists" do
+      let(:root) { Dir.mktmpdir }
+
+      before do
+        base = File.join(root, "specs", "001-demo")
+        FileUtils.mkdir_p(File.join(base, "status", "state"))
+        %w[rev-2 rev-3].each { |r| FileUtils.mkdir_p(File.join(base, "plan-review", r, "src")) }
+        File.write(File.join(base, "plan-review", "revisions.json"),
+                   JSON.generate([{ "revision" => 2 }, { "revision" => 3 }]))
+        File.write(File.join(base, "status", "state", "plan.json"),
+                   JSON.generate("lane" => "SKELETON", "approval" => { "recorded" => true, "plan_revision" => 2 }))
+      end
+
+      it "warns on the dashboard and doesn't mark the approval done" do
+        html = described_class.render_html(described_class.build(root, "001-demo", false))
+        expect(html).to include("plan rev 3 is newer than the approved rev 2")
+        expect(html).to match(/gate todo">\s*<span class="dot"><\/span>\s*<div><strong>Approval/)
+      end
+    end
   end
 end

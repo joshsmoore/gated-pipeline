@@ -25,7 +25,8 @@ in both before deciding the issue has no plan: never start a second
 **Re-entry while halted.** If the feature dir for this issue already exists with
 `plan-review/revisions.json` (a rendered revision; `artifact.json` exists only
 when the page was published), and either no approval is recorded or the latest
-revision in `plan-review/revisions.json` is newer than `approval.plan_revision`
+rendered revision (one with a snapshot; `claude-status` shows it) is newer than
+`approval.plan_revision`
 (a revision rendered after approval, awaiting its own), and either `comments` was
 passed or the human says to process, read or apply their comments, go straight
 to §6b: do not re-fetch, re-route or re-plan from scratch. After approval, work
@@ -48,8 +49,11 @@ but never approved), go straight to step 5 for it.
 5. Return to §6 for approval of the new revision. The earlier approval no longer
    covers what gets built: `claude-status` warns until the new one is recorded.
 6. On approval, record `approval.plan_revision` again as §7 does, rewrite the
-   issue's acceptance block, commit the feature dir on the feature branch
-   ("Plan for #<issue>: approved rev <N>") and push, give the lease back, and
+   issue's acceptance block, commit the feature dir on the branch the worktree is
+   on ("Plan for #<issue>: approved rev <N>") and push. That is the feature
+   branch, or on a phased lane mid-phase the phase branch, whose PR carries the
+   plan into the feature branch: never switch branches with work in progress.
+   Say in that PR's description that it carries a re-approved plan, give the lease back, and
    stop. Skip §7's branch, worktree and move steps: they are already done.
 
 ## Tooling

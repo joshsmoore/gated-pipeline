@@ -58,6 +58,15 @@ RSpec.describe FeatureRoot do
       expect(File.exist?(File.join(env, "specs", slug, "status", "state"))).to be(false)
     end
 
+    it "keeps the planning history when the hook already started a log in the worktree" do
+      File.write(File.join(env, "specs", slug, "status", "activity.jsonl"), "old\n")
+      FileUtils.mkdir_p(File.join(wt, "web", "specs", slug, "status"))
+      File.write(File.join(wt, "web", "specs", slug, "status", "activity.jsonl"), "new\n")
+      described_class.adopt_status(File.join(wt, "web"), slug, env: env)
+      expect(File.read(File.join(wt, "web", "specs", slug, "status", "activity.jsonl"))).to eq("old\nnew\n")
+      expect(Dir.exist?(File.join(env, "specs", slug, "status"))).to be(false)
+    end
+
     it "leaves a worktree that already has state alone" do
       FileUtils.mkdir_p(File.join(wt, "web", "specs", slug, "status", "state"))
       described_class.adopt_status(File.join(wt, "web"), slug, env: env)

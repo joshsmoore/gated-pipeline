@@ -32,8 +32,10 @@ command inside the stack** when that is set).
 - On `feature/<NNN>-<slug>`, in its worktree, working tree clean.
 - `specs/<NNN>-<slug>/plan.md` exists, and `claude-status <slug>` shows the lane
   as SKELETON with approval recorded. When `plan-review/revisions.json` exists, the
-  approved `plan_revision` must be the latest in it: if a later revision exists,
-  it was never approved, so STOP and send the human to `/plan-issue <issue#>
+  approved `plan_revision` must be the latest rendered revision (`claude-status`
+  shows it as `rev N` and warns when the approval is behind it; a revision
+  listed without a snapshot was never rendered and doesn't count): if a later
+  one exists, it was never approved, so STOP and send the human to `/plan-issue <issue#>
   revise` to approve it.
 - If `acceptance.feature` exists, list the scenarios with
   `${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --scenarios`. They

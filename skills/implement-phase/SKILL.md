@@ -68,8 +68,10 @@ resolution. Record the chosen model and PR base for the §7 summary.
   feature without one falls back to `spec.md`/`plan.md` for acceptance).
   Read if present: `design.md`, `spec.md`, `data-model.md`, `contracts/`,
   `research.md`, `quickstart.md`.
-  The approved `plan_revision` (in `claude-status`) must be the latest in
-  `plan-review/revisions.json`; if a later revision exists unapproved, STOP and send
+  The approved `plan_revision` (in `claude-status`) must be the latest rendered
+  revision (`claude-status` warns when it isn't; one listed in
+  `plan-review/revisions.json` without a snapshot doesn't count); if a later
+  revision exists unapproved, STOP and send
   the human to `/plan-issue <issue#> revise` to approve it.
 - **Preflight (STOP on any failure):**
   - Working tree is clean. A dirty tree from a half-finished task silently rides into

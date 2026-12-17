@@ -41,8 +41,20 @@ module FeatureRoot
     require "fileutils"
     FileUtils.mkdir_p(to)
     Dir.children(from).each do |name|
-      FileUtils.mv(File.join(from, name), File.join(to, name)) unless File.exist?(File.join(to, name))
+      src = File.join(from, name)
+      dst = File.join(to, name)
+      if name == "activity.jsonl" && File.exist?(dst)
+        # The hook may already have started a log here: keep the older history
+        # first, then what was logged since.
+        File.write(dst, File.read(src) + File.read(dst))
+        FileUtils.rm_f(src)
+      elsif File.exist?(dst)
+        FileUtils.rm_rf(src) # regenerated output (status.json/html); the new one wins
+      else
+        FileUtils.mv(src, dst)
+      end
     end
+    FileUtils.rm_rf(from)
   rescue SystemCallError
     nil
   end
