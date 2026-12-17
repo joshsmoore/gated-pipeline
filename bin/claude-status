@@ -57,11 +57,25 @@ module ClaudeStatus
       return cand if Dir.exist?(File.join(root, "specs", cand))
     end
 
-    # fallback: most-recently-modified specs subdir
+    # fallback: the most recently modified feature dir, here or in a feature
+    # worktree (after approval a feature's dir lives only in its worktree)
     return nil unless fallback
 
-    dirs = Dir.glob(File.join(root, "specs", "*")).select { |d| File.directory?(d) }
+    dirs = Dir.glob(File.join(root, "specs", "*")).select { |d| File.directory?(d) } + worktree_feature_dirs(root)
     dirs.max_by { |d| File.mtime(d) }&.then { |d| File.basename(d) }
+  end
+
+  # specs/<slug> dirs in the repository's feature/* and phase/* worktrees.
+  def worktree_feature_dirs(root)
+    prefix = `git -C #{shq(root)} rev-parse --show-prefix 2>/dev/null`.strip
+    list = `git -C #{shq(root)} worktree list --porcelain 2>/dev/null`
+    list.split("\n\n").map do |entry|
+      top = entry[/^worktree (.+)$/, 1]
+      branch = entry[%r{^branch refs/heads/(.+)$}, 1].to_s
+      slug = branch[%r{\Afeature/(.+)\z}, 1] || branch[%r{\Aphase/(.+)-p\d+\z}, 1]
+      dir = top && slug && File.join(top, prefix, "specs", slug)
+      dir if dir && File.directory?(dir)
+    end.compact
   end
 
   def shq(str)
@@ -436,7 +450,11 @@ module ClaudeStatus
     return nil unless latest && orch[:approval_recorded]
     approved = as_int(orch[:approved_revision])
     return "approval names no plan revision; the latest is rev #{latest}" unless approved
-    return nil if approved >= latest
+    if approved > latest
+      return "approval names plan rev #{approved}, which was never rendered (the latest is rev #{latest}): " \
+             "re-approve a rendered revision"
+    end
+    return nil if approved == latest
 
     "plan rev #{latest} is newer than the approved rev #{approved}: re-approve before building"
   end

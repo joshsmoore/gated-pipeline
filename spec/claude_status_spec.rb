@@ -248,6 +248,21 @@ RSpec.describe ClaudeStatus do
     end
   end
 
+  describe ".detect_slug with approved features in worktrees" do
+    it "finds the newest feature dir in a feature worktree from the main checkout" do
+      main = File.realpath(Dir.mktmpdir)
+      run = ->(*args) { system("git", "-C", main, *args, out: File::NULL, err: File::NULL) || raise(args.join(" ")) }
+      run.call("init", "-q", "-b", "main")
+      run.call("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i")
+      wt = File.join(File.realpath(Dir.mktmpdir), "wt")
+      run.call("worktree", "add", "-q", "-b", "feature/042-x", wt)
+      FileUtils.mkdir_p(File.join(main, "specs", "041-old"))
+      FileUtils.touch(File.join(main, "specs", "041-old"), mtime: Time.now - 3600)
+      FileUtils.mkdir_p(File.join(wt, "specs", "042-x"))
+      expect(described_class.detect_slug(main, nil)).to eq("042-x")
+    end
+  end
+
   describe ".latest_plan_revision" do
     it "skips a revision whose snapshot never landed" do
       base = Dir.mktmpdir
@@ -278,6 +293,10 @@ RSpec.describe ClaudeStatus do
 
     it "says nothing before approval" do
       expect(warning(nil, 2, recorded: false)).to be_nil
+    end
+
+    it "warns when the approval names a revision that was never rendered" do
+      expect(warning(5, 3)).to include("approval names plan rev 5, which was never rendered")
     end
 
     it "reads a revision stated as a string" do
