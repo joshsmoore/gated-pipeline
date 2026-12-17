@@ -93,6 +93,7 @@ module PlanReview
     feature_tags = []
     rule_tags = []
     misplaced = []
+    current = outline = nil
     text.each_line.with_index(1) do |raw, lineno|
       line = raw.strip
       # Doc strings (""" or ```) hold free text: a line in one that starts with @
@@ -114,22 +115,34 @@ module PlanReview
         # scenario under them (a @non-ui on a Rule makes all of its scenarios
         # non-ui).
         feature_tags = pending_tags
+        current = outline = nil
         misplaced.concat(pending_tags.grep(ID_RE).map { |t| "#{t} on the Feature (line #{lineno})" })
         rule_tags = []
         pending_tags = []
       elsif line =~ /\ARule:/
         rule_tags = pending_tags
+        current = outline = nil
         misplaced.concat(pending_tags.grep(ID_RE).map { |t| "#{t} on a Rule (line #{lineno})" })
         pending_tags = []
       elsif (m = SCENARIO_RE.match(line))
         tags = (feature_tags + rule_tags + pending_tags).uniq
-        scenarios << { "name" => m[2], "line" => lineno, "tags" => tags, "own_tags" => pending_tags, "steps" => [] }
+        current = { "name" => m[2], "line" => lineno, "tags" => tags, "own_tags" => pending_tags, "steps" => [] }
+        scenarios << current
+        outline = current
         pending_tags = []
-      elsif line =~ /\A(Background|Examples|Scenarios):/
-        # Tags above these belong to them, never to the next scenario.
+      elsif line =~ /\A(Examples|Scenarios):/
+        # An Examples block's tags apply to the outline above it (Gherkin gives
+        # them to the scenarios its rows generate); an id there names nothing.
+        misplaced.concat(pending_tags.grep(ID_RE).map { |t| "#{t} on an Examples block (line #{lineno})" })
+        outline["tags"] |= pending_tags.reject { |t| ID_RE.match?(t) } if outline
         pending_tags = []
-      elsif scenarios.any? && line =~ /\A(Given|When|Then|And|But|\*)\s/
-        scenarios.last["steps"] << line
+        current = nil
+      elsif line =~ /\ABackground:/
+        pending_tags = []
+        current = outline = nil
+      elsif current && line =~ /\A(Given|When|Then|And|But|\*)\s/
+        # Only a scenario's own steps count: a later Background's are not its.
+        current["steps"] << line
       end
     end
     scenarios.each do |s|
@@ -286,10 +299,11 @@ module PlanReview
       o.on("--release TOKEN") { |v| opts[:release] = v }
       o.on("--lease TOKEN") { |v| opts[:lease] = v }
       o.on("--force") { opts[:force] = true }
+      o.on("--root DIR") { |v| opts[:root] = v }
     end.parse!(argv)
     abort_usage("--slug is required") unless opts[:slug]
 
-    root = ENV["CLAUDE_PROJECT_DIR"] || Dir.pwd
+    root = project_root(opts[:slug], opts[:root])
     dir = File.join(root, "specs", opts[:slug])
     review_dir = File.join(dir, "plan-review")
     return locked(review_dir, wait: true) { claim(review_dir, opts[:claim], opts[:force]) } if opts[:claim]
@@ -348,6 +362,18 @@ module PlanReview
     end
   end
 
+  # The project to work in: --root if given; else the current directory when it
+  # holds this feature (the commands cd into the feature worktree, and
+  # CLAUDE_PROJECT_DIR still names the main checkout); else CLAUDE_PROJECT_DIR
+  # when set and not empty; else the current directory.
+  def project_root(slug, given)
+    return given if given && !given.empty?
+    return Dir.pwd if File.directory?(File.join(Dir.pwd, "specs", slug))
+
+    env = ENV["CLAUDE_PROJECT_DIR"].to_s
+    env.empty? ? Dir.pwd : env
+  end
+
   # ---- the lease ------------------------------------------------------------
 
   def lease_path(review_dir)
@@ -392,43 +418,51 @@ module PlanReview
 
   # ---- finding each scenario's spec -----------------------------------------
 
-  # The lines this branch added to spec files under dirs since the merge base
-  # with base, committed or not, as {file => [line, ...]}; an untracked file
-  # counts whole. Only added lines can prove this feature's scenarios: ids
-  # restart at AC-1 in every feature, so an older feature's `AC-1` example
-  # elsewhere, or earlier in the same file, proves nothing here. Paths are
-  # relative to root even when root is below the git top level (a monorepo app).
-  def added_spec_lines(root, base, dirs)
+  # Which ids each spec file gained on this branch: {file => [id, ...]}.
+  #
+  # Ids restart at AC-1 in every feature, so only an id this branch added can
+  # prove this feature's scenarios. For each spec file under dirs that changed
+  # since the merge base with base (committed or not, renames followed across the
+  # whole tree), count each id's occurrences at the merge base (under the file's
+  # old name) and now; only ids whose count went up are new. A reworded or moved
+  # older example keeps its count, so it doesn't count. Paths are relative to
+  # root even when root is below the git top level (a monorepo app).
+  def new_ids_by_file(root, base, dirs)
     merge_base = git!(root, "merge-base", base, "HEAD").strip
-    added = Hash.new { |h, k| h[k] = [] }
-    file = nil
-    in_header = false
-    # Plain unified diff whatever the user's git config: no external diff tool
-    # (difftastic), fixed a/ b/ prefixes (not mnemonic ones). Header lines are
-    # read only between "diff --git" and the first "@@", so an added line that
-    # itself starts with "++ " is content, not a file name.
-    # Renames are detected explicitly and across the whole tree (no pathspec), so
-    # a spec moved into a spec dir is a rename, not a new file whose old ids all
-    # count as added; files are filtered to the dirs afterwards.
-    git!(root, "diff", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
-         "--relative", "--find-renames", "-U0", "--diff-filter=AMR", merge_base).each_line do |line|
-      if line.start_with?("diff --git ")
-        in_header = true
-        file = nil
-      elsif in_header && line.start_with?("+++ ")
-        file = line.chomp.sub(/\t\z/, "")[%r{\A\+\+\+ b/(.*)\z}, 1]
-      elsif line.start_with?("@@")
-        in_header = false
-      elsif !in_header && file && line.start_with?("+")
-        added[file] << line[1..-1]
-      end
+    pairs = {}
+    git!(root, "diff", "--no-ext-diff", "--name-status", "--relative", "--find-renames",
+         "--diff-filter=AMR", merge_base).each_line do |line|
+      status, *paths = line.chomp.split("\t")
+      next if paths.empty?
+
+      pairs[paths.last] = status.start_with?("R") ? paths.first : (status == "A" ? nil : paths.first)
     end
-    git!(root, "ls-files", "--others", "--exclude-standard", "--", *dirs).split("\n").each do |f|
-      path = File.join(root, f)
-      added[f].concat(read_text(path).lines) if File.file?(path)
+    git!(root, "ls-files", "--others", "--exclude-standard").split("\n").each { |f| pairs[f] = nil }
+    pairs.select! { |new, _| dirs.any? { |d| new.start_with?("#{d}/") } && File.file?(File.join(root, new)) }
+    pairs.each_with_object({}) do |(new, old), out|
+      before = old ? count_ids(git!(root, "show", "#{merge_base}:./#{old}")) : Hash.new(0)
+      now = count_ids(read_text(File.join(root, new)))
+      gained = now.select { |id, n| n > before[id] }.keys
+      out[new] = gained
     end
-    prefixes = dirs.map { |d| "#{d.chomp('/')}/" }
-    added.select { |f, _| prefixes.any? { |p| f.start_with?(p) } }
+  end
+
+  def count_ids(text)
+    counts = Hash.new(0)
+    text.scan(SPEC_ID_RE) { |(id)| counts["AC-#{id}"] += 1 }
+    counts
+  end
+
+  # Spec dirs as paths relative to root, however they were written: "spec/x",
+  # "./spec/x/" or an absolute path inside root. One outside root is an error.
+  def normalize_dirs(root, dirs)
+    top = File.expand_path(root)
+    dirs.map do |d|
+      full = File.expand_path(d, top)
+      raise "--spec-dirs #{d} is not inside #{top}" unless full == top || full.start_with?("#{top}/")
+
+      full.delete_prefix("#{top}/").chomp("/")
+    end
   end
 
   def git!(root, *args)
@@ -440,23 +474,19 @@ module PlanReview
   end
 
   def find_specs(root, parsed, base, dirs)
-    added = added_spec_lines(root, base, dirs)
-    files = added.keys.sort
+    gained = new_ids_by_file(root, base, normalize_dirs(root, dirs))
     found = Hash.new { |h, k| h[k] = [] }
-    added.each do |f, lines|
-      lines.join.scan(SPEC_ID_RE) { |(id)| found["AC-#{id}"] << f }
-    end
+    gained.each { |f, ids| ids.each { |id| found[id] << f } }
     rows = parsed["scenarios"].map do |s|
-      s.slice("id", "priority", "layer", "name").merge("files" => found[s["id"]].uniq)
+      s.slice("id", "priority", "layer", "name").merge("files" => found[s["id"]].sort)
     end
-    puts JSON.pretty_generate({ "base" => base, "searched" => files, "scenarios" => rows,
+    puts JSON.pretty_generate({ "base" => base, "searched" => gained.keys.sort, "scenarios" => rows,
                                 "missing" => rows.select { |r| r["files"].empty? }.map { |r| r["id"] } })
     0
   rescue RuntimeError => e
     warn "plan-review: #{e.message}"
     2
   end
-
 
   def publish(dir, slug, note, parsed, comments = [])
     review_dir = File.join(dir, "plan-review")

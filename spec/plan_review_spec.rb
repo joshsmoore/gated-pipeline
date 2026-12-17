@@ -116,6 +116,40 @@ RSpec.describe PlanReview do
     end
   end
 
+  describe ".parse with Background and Examples" do
+    it "does not give a later Background's steps to the scenario before it" do
+      text = <<~GHERKIN
+        Feature: F
+          @AC-1 @P1
+          Scenario: a
+            Given x
+
+          Rule: r
+            Background:
+              Then bg
+            @AC-2 @P1
+            Scenario: b
+              Then y
+      GHERKIN
+      expect(described_class.lint(described_class.parse(text))).to include(a_string_matching(/\(a\): no Then step/))
+    end
+
+    it "applies an Examples block's tags to its outline" do
+      text = <<~GHERKIN
+        Feature: F
+          @AC-1 @P2
+          Scenario Outline: retries <n>
+            Given <n>
+            Then ok
+            @non-ui
+            Examples:
+              | n |
+              | 1 |
+      GHERKIN
+      expect(described_class.parse(text)["scenarios"].first["layer"]).to eq("non-ui")
+    end
+  end
+
   describe ".lint" do
     def errors_for(text)
       described_class.lint(described_class.parse(text))
@@ -415,6 +449,24 @@ RSpec.describe PlanReview do
         expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
       end
 
+      it "does not count an older example this branch only reworded" do
+        File.write(File.join(root, "spec", "system", "old_spec.rb"), "it \"AC-1: an older feature, reworded\" do end\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "reword")
+        expect(found["missing"]).to eq(%w[AC-1 AC-2])
+      end
+
+      it "takes spec dirs written with ./ or as absolute paths" do
+        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: exports\" do end\n")
+        [["./spec/system/"], [File.join(root, "spec", "system")]].each do |(d)|
+          out = StringIO.new
+          $stdout = out
+          described_class.run(["--slug", "099-x", "--find-specs", "--base", "main", "--spec-dirs", d])
+          $stdout = STDOUT
+          expect(JSON.parse(out.string)["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
+        end
+      end
+
       it "matches the id exactly" do
         File.write(File.join(root, "spec", "system", "x_spec.rb"), 'it "MAC-1, AC-12 and AC-2a" do end')
         expect(found["missing"]).to eq(%w[AC-1 AC-2])
@@ -451,6 +503,23 @@ RSpec.describe PlanReview do
       out, err, status = Open3.capture3(env, RbConfig.ruby, script, "--slug", "099-x", "--scenarios", unsetenv_others: true)
       expect([status.exitstatus, err]).to eq([0, ""])
       expect(JSON.parse(out).size).to eq(2)
+    end
+
+    describe "project root" do
+      it "treats an empty CLAUDE_PROJECT_DIR as unset" do
+        ENV["CLAUDE_PROJECT_DIR"] = ""
+        Dir.chdir(root) { expect(described_class.run(["--slug", "099-x", "--lint"])).to eq(0) }
+      end
+
+      it "prefers the current directory when it holds the feature" do
+        ENV["CLAUDE_PROJECT_DIR"] = Dir.mktmpdir
+        Dir.chdir(root) { expect(described_class.run(["--slug", "099-x", "--lint"])).to eq(0) }
+      end
+
+      it "takes --root over everything" do
+        ENV["CLAUDE_PROJECT_DIR"] = Dir.mktmpdir
+        expect(described_class.run(["--slug", "099-x", "--lint", "--root", root])).to eq(0)
+      end
     end
 
     it "refuses a revision in which nothing changed" do

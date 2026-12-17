@@ -16,9 +16,12 @@ the user to copy the plugin's `templates/pipeline.md` there.
 `comments` or `revise`.
 
 **Re-entry while halted.** If the feature dir for this issue already exists with
-`plan-review/artifact.json`, no approval is recorded, and either `comments` was
+`plan-review/artifact.json`, and either no approval is recorded or the latest
+revision in `plan-review/revisions.json` is newer than `approval.plan_revision`
+(a revision rendered after approval, awaiting its own), and either `comments` was
 passed or the human says to process, read or apply their comments, go straight
-to §6b: do not re-fetch, re-route or re-plan from scratch. The same applies when
+to §6b: do not re-fetch, re-route or re-plan from scratch. After approval, work
+from the feature worktree, where the feature dir lives. The same applies when
 this session is told that a comment was sent to Claude on the plan artifact.
 
 **Re-entry after approval.** If approval is recorded and either `revise` was

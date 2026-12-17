@@ -159,12 +159,21 @@ features' specs. Use:
 plan-review --slug <slug> --find-specs --base origin/<default> --spec-dirs spec/system,spec/requests
 ```
 
-It looks only at the lines this branch added to spec files since the merge base
-with `--base` (committed or not; an untracked file counts whole), so an older
-feature's `AC-1` example in the same file doesn't count. It matches the id
+For each spec file this branch added, changed or moved since the merge base with
+`--base` (committed or not), it counts each id at the merge base and now; only
+ids whose count went up are this feature's. An older feature's `AC-1` example in
+the same file, reworded or moved, doesn't count. It matches the id
 exactly (`AC-1` is not `MAC-1`, `AC-12` or `AC-1a`), works when the project sits
 below the git top level, fails loudly on a git error, and prints each scenario's
 files and the ids with none (`missing`).
+
+## Which project it works in
+
+`--root <dir>` if given. Otherwise the current directory when it holds
+`specs/<slug>` (the commands `cd` into the feature worktree, while
+`CLAUDE_PROJECT_DIR` still names the main checkout), then `CLAUDE_PROJECT_DIR`
+when set and not empty, then the current directory. `--spec-dirs` may be written
+relative (`spec/system`, `./spec/system/`) or absolute, but must be inside it.
 
 Other uses:
 - `plan-review --slug <slug> --lint`: check the Gherkin only.
