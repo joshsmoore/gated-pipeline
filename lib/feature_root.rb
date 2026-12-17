@@ -27,6 +27,26 @@ module FeatureRoot
     worktree_with(env || cwd, slug) || env || cwd
   end
 
+  # Features approved before the plan moved into the worktree kept their
+  # gitignored status/ (gate state, activity) in the main checkout. When the
+  # resolved checkout has none and the project dir does, move it over once, so
+  # the approval stays visible and later writes land beside it.
+  def adopt_status(root, slug, env: ENV["CLAUDE_PROJECT_DIR"])
+    return if env.to_s.empty? || File.expand_path(env) == File.expand_path(root) || !holds?(root, slug)
+
+    from = File.join(env, "specs", slug, "status")
+    to = File.join(root, "specs", slug, "status")
+    return unless File.directory?(File.join(from, "state")) && !File.directory?(File.join(to, "state"))
+
+    require "fileutils"
+    FileUtils.mkdir_p(to)
+    Dir.children(from).each do |name|
+      FileUtils.mv(File.join(from, name), File.join(to, name)) unless File.exist?(File.join(to, name))
+    end
+  rescue SystemCallError
+    nil
+  end
+
   def holds?(dir, slug)
     File.directory?(File.join(dir, "specs", slug))
   end

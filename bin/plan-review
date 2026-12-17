@@ -232,7 +232,9 @@ module PlanReview
   # none, which made Ruby read "…" as invalid US-ASCII and crash), and bytes that
   # aren't UTF-8 are replaced rather than failing the render.
   def read_text(path)
-    File.read(path, mode: "r:UTF-8").scrub
+    # A byte-order mark ("UTF-8 with BOM" in some editors) would hide the
+    # first line's "Feature:" or "@tag" from the parser.
+    File.read(path, mode: "r:UTF-8").scrub.delete_prefix("\uFEFF")
   end
 
   def utf8(text)
@@ -467,10 +469,12 @@ module PlanReview
   # (git ls-files) and planning dirs. Outside git, every file under dirs.
   def spec_files(root, dirs)
     specs = dirs.map { |d| d.empty? ? "." : d }
-    out, status = Open3.capture2("git", "-C", root, "-c", "core.quotePath=false", "ls-files", "--cached",
+    # -z: names are NUL-separated and never C-quoted (a quote, backslash or tab
+    # in a file name would otherwise be printed in quotes and never match).
+    out, status = Open3.capture2("git", "-C", root, "ls-files", "-z", "--cached",
                                  "--others", "--exclude-standard", "--", *specs, err: File::NULL)
     files = if status.success?
-              utf8(out).split("\n").uniq
+              utf8(out).split("\0").uniq
             else
               specs.flat_map { |d| Dir.glob(d == "." ? "**/*" : "#{d}/**/*", base: root) }
             end

@@ -415,6 +415,11 @@ RSpec.describe PlanReview do
         end
       end
 
+      it "finds a spec whose name has a quote or a backslash" do
+        write("spec/system/export \"pdf\"\\x_spec.rb", "it \"099/AC-1: exports\" do end\n")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/export \"pdf\"\\x_spec.rb"])
+      end
+
       it "keeps a non-ASCII spec path as written" do
         write("spec/system/café_spec.rb", "it \"099/AC-1: exports\" do end\n")
         expect(found["scenarios"].first["files"]).to eq(["spec/system/café_spec.rb"])
@@ -443,6 +448,11 @@ RSpec.describe PlanReview do
         expect { expect(described_class.run(["--slug", "099-x", "--claim", "wt-session", "--root", wt])).to eq(1) }
           .to output(/held by another session/).to_stderr
       end
+    end
+
+    it "reads a feature file saved with a byte-order mark" do
+      File.write(File.join(dir, "acceptance.feature"), "\uFEFF" + File.read(File.join(dir, "acceptance.feature")))
+      expect(described_class.run(["--slug", "099-x", "--lint"])).to eq(0)
     end
 
     it "renders a source holding bytes that are not UTF-8" do

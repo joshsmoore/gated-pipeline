@@ -757,6 +757,7 @@ module ClaudeStatus
     slug ||= cand if cand && FeatureRoot.holds?(FeatureRoot.find(cand), cand)
     slug ||= detect_slug(proj_root, nil)
     root = slug ? FeatureRoot.find(slug) : proj_root
+    FeatureRoot.adopt_status(root, slug) if slug
     if slug.nil? || !Dir.exist?(File.join(root, "specs", slug))
       warn "claude-status: no feature detected (looked for a feature/* branch or specs/* dir)."
       return 0

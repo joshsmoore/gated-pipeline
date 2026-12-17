@@ -23,7 +23,8 @@ in both before deciding the issue has no plan: never start a second
 `specs/<NNN>-<slug>/` in the main checkout.
 
 **Re-entry while halted.** If the feature dir for this issue already exists with
-`plan-review/artifact.json`, and either no approval is recorded or the latest
+`plan-review/revisions.json` (a rendered revision; `artifact.json` exists only
+when the page was published), and either no approval is recorded or the latest
 revision in `plan-review/revisions.json` is newer than `approval.plan_revision`
 (a revision rendered after approval, awaiting its own), and either `comments` was
 passed or the human says to process, read or apply their comments, go straight
@@ -456,8 +457,10 @@ When the human approves:
   cut from `<default>`, which doesn't have `specs/<NNN>-<slug>/`: planning wrote it
   in the main checkout. Before giving the lease back, move the whole dir
   (`status/` and `plan-review/` included) from the main checkout into the
-  worktree: `mv <main checkout>/specs/<NNN>-<slug> specs/` when the worktree has
-  none, and never merge two copies. Then commit it on the feature branch
+  worktree: `mkdir -p specs && mv <main checkout>/specs/<NNN>-<slug>
+  specs/<NNN>-<slug>` (the full target path: on a repo's first feature the
+  worktree has no `specs/` yet) when the worktree has none, and never merge two
+  copies. Then commit it on the feature branch
   (`git add specs/<NNN>-<slug> && git commit -m "Plan for #<issue>: approved rev <N>"`;
   `status/` stays out, it is gitignored) and push. After this the main checkout
   has no copy, so every later revision, comment round and gate state is read and

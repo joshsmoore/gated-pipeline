@@ -44,6 +44,33 @@ RSpec.describe FeatureRoot do
     expect(described_class.find(slug, cwd: "/", env: File.join(main, "web"))).to eq(File.join(main, "web"))
   end
 
+  describe ".adopt_status" do
+    let(:env) { File.join(main, "web") }
+
+    before do
+      FileUtils.mkdir_p(File.join(env, "specs", slug, "status", "state"))
+      File.write(File.join(env, "specs", slug, "status", "state", "plan.json"), "{}\n")
+    end
+
+    it "moves a pre-worktree feature's status into the worktree once" do
+      described_class.adopt_status(File.join(wt, "web"), slug, env: env)
+      expect(File.read(File.join(wt, "web", "specs", slug, "status", "state", "plan.json"))).to eq("{}\n")
+      expect(File.exist?(File.join(env, "specs", slug, "status", "state"))).to be(false)
+    end
+
+    it "leaves a worktree that already has state alone" do
+      FileUtils.mkdir_p(File.join(wt, "web", "specs", slug, "status", "state"))
+      described_class.adopt_status(File.join(wt, "web"), slug, env: env)
+      expect(File.exist?(File.join(env, "specs", slug, "status", "state", "plan.json"))).to be(true)
+    end
+
+    it "never creates a feature dir in a checkout that doesn't hold it" do
+      other = Dir.mktmpdir
+      described_class.adopt_status(other, slug, env: env)
+      expect(Dir.exist?(File.join(other, "specs"))).to be(false)
+    end
+  end
+
   it "falls back to the project dir, then the current directory" do
     expect(described_class.find("999-none", cwd: main, env: File.join(main, "web"))).to eq(File.join(main, "web"))
     expect(described_class.find("999-none", cwd: main, env: "")).to eq(main)

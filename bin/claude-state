@@ -60,7 +60,9 @@ module ClaudeState
   # The checkout that holds this feature (see lib/feature_root.rb; bin/plan-review
   # and bin/claude-status resolve it the same way).
   def root_for(slug)
-    FeatureRoot.find(slug)
+    root = FeatureRoot.find(slug)
+    FeatureRoot.adopt_status(root, slug)
+    root
   end
 
   # "true"/"false"/"null" and numerics become their JSON types; everything else
