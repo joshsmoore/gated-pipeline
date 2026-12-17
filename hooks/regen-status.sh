@@ -9,7 +9,7 @@
 
 set -uo pipefail
 
-cat >/dev/null 2>&1 || true   # drain the hook's stdin payload (unused)
+input=$(cat 2>/dev/null || true)   # the hook's stdin payload; only .cwd is used
 
 proj="${CLAUDE_PROJECT_DIR:-$PWD}"
 root="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -19,6 +19,11 @@ command -v ruby >/dev/null 2>&1 || exit 0
 
 # GitHub PR/issue state is cached in status.json for 10 min (see fetch_github),
 # so the per-turn gh lookup is paid at most once per window, not every turn.
+# Run from the session's own directory: claude-status reads the checkout that
+# holds the feature, the current directory (a feature worktree) first.
+cwd=""
+command -v jq >/dev/null 2>&1 && cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)
+[ -n "$cwd" ] && [ -d "$cwd" ] && cd "$cwd" 2>/dev/null
 ruby "$root/bin/claude-status" --write >/dev/null 2>&1 || true
 
 exit 0

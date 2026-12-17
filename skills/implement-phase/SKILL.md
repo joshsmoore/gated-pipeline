@@ -63,9 +63,16 @@ resolution. Record the chosen model and PR base for the §7 summary.
 - **FEATURE_DIR** = `specs/<slug>/` for the resolved slug. Use absolute paths.
   (Optional heavy-lane convenience: if `.specify/scripts/bash/check-prerequisites.sh`
   exists you may run it `--json`; its absence is not an error.)
-- Read from FEATURE_DIR: `tasks.md` (required), `plan.md` (required).
-  Read if present: `spec.md`, `data-model.md`, `contracts/`, `research.md`,
-  `quickstart.md`.
+- Read from FEATURE_DIR: `tasks.md` (required), `plan.md` (required),
+  `acceptance.feature` (required for plans made since it was introduced; an older
+  feature without one falls back to `spec.md`/`plan.md` for acceptance).
+  Read if present: `design.md`, `spec.md`, `data-model.md`, `contracts/`,
+  `research.md`, `quickstart.md`.
+  The approved `plan_revision` (in `claude-status`) must be the latest rendered
+  revision (`claude-status` warns when it isn't; one listed in
+  `plan-review/revisions.json` without a snapshot doesn't count); if a later
+  revision exists unapproved, STOP and send
+  the human to `/plan-issue <issue#> revise` to approve it.
 - **Preflight (STOP on any failure):**
   - Working tree is clean. A dirty tree from a half-finished task silently rides into
     the next task's commit and breaks the one-commit-per-task invariant.
@@ -129,7 +136,8 @@ For each remaining task in the phase, in order:
 
 1. **Implement (fresh context).** Dispatch the `task-implementer` subagent
    (`subagent_type: "gated-pipeline:task-implementer"`) with: the
-   single task's ID, description, and target file path(s); pointers to `plan.md` /
+   single task's ID, description, and target file path(s); the `@AC-<n>` scenarios
+   it serves, quoted from `acceptance.feature`; pointers to `plan.md` / `design.md` /
    `spec.md` and any relevant `contracts/` or `data-model.md`; `BASE_URL` if it needs
    the running app; and the verification command(s) for self-check. It writes the
    files and returns a summary ("verified green") or a **blocked** report. Fresh

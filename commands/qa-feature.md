@@ -57,11 +57,13 @@ branch.
   `<evidence-dir>/<NNN>-<slug>/`, where `<evidence-dir>` is the profile's
   **Evidence → Local screenshot directory** (gitignored — screenshots are never
   committed; see `${CLAUDE_PLUGIN_ROOT}/reference/issue-attachments.md`).
-- The subagent derives the acceptance criteria, boots the app (the profile's
-  **Commands → Boot the dev stack**), drives each scenario in the browser
+- The subagent loads the scenarios from `acceptance.feature`, runs each one's
+  full-stack spec (the profile's **Specs → Run acceptance specs**), boots the app
+  (the profile's **Commands → Boot the dev stack**), drives each scenario live
   (capturing screenshots), re-drives any touched **Critical flows**, attaches the
-  screenshots to the issue in one comment, flags P1 scenarios with no automated
-  spec coverage, writes `specs/<NNN>-<slug>/QA-REPORT.md`, and returns a verdict.
+  screenshots to the issue in one comment, writes
+  `specs/<NNN>-<slug>/QA-REPORT.md`, and returns a verdict. A scenario without a
+  passing full-stack spec blocks.
   It does the driving in a fresh context so this command stays clean.
 - If the profile's **Boot** is `none` and no app answers at the base URL, the
   subagent returns `BLOCKED`; say so and offer Human-click mode below.
@@ -90,6 +92,7 @@ Before relaying anything, record the verdict where the tooling reads it:
 ```bash
 claude-state --slug <NNN>-<slug> --gate qa --assert \
   --json '{"verdict":"<READY|BLOCKERS>","scenarios":{"total":<n>,"passed":<n>},
+           "acceptance":{"specs_found":<n>,"specs_passing":<n>},
            "blockers":<n>,"coverage_gaps":<n>}'
 ```
 `claude-status` has misreported `qa.present: false` against a READY
@@ -99,7 +102,8 @@ it no longer has to.
 ## 4. Surface the result (report-only — no fixes, no final PR)
 Relay to the human:
 - The **verdict**: `READY` or `BLOCKERS`.
-- A per-scenario PASS/FAIL roll-up and the count of spec-coverage gaps.
+- A per-scenario roll-up: id, spec result, live result. Then the count of
+  scenarios with no passing spec and of coverage gaps.
 - The `QA-REPORT.md` path and the **evidence comment URL** on the issue. If the
   subagent stopped because GitHub is signed out in the browser, ask the human to
   sign in there and re-dispatch; if it reported `NOT ATTACHED`, say so.

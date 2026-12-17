@@ -27,7 +27,8 @@ or the most-recently-touched `specs/` dir.
    ```
 
    If it prints "no feature detected", ask the user which slug they mean (list
-   `specs/*/` dirs) and re-run with it.
+   `specs/*/` dirs, and for approved features the ones in their worktrees:
+   `git worktree list`, then `<worktree>/specs/*/`) and re-run with it.
 
 2. **Read the structured detail** for anything the terminal summary truncates —
    `specs/<slug>/status/status.json` (phases/tasks, adversary verdict + blocker/

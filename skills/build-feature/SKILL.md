@@ -30,8 +30,22 @@ command inside the stack** when that is set).
 
 ## 1. Preconditions (STOP if unmet)
 - On `feature/<NNN>-<slug>`, in its worktree, working tree clean.
-- `specs/<NNN>-<slug>/plan.md` exists and `claude-status <slug>` shows the lane
-  as SKELETON with approval recorded.
+- `specs/<NNN>-<slug>/plan.md` exists, and `claude-status <slug>` shows the lane
+  as SKELETON with approval recorded. When `plan-review/revisions.json` exists, the
+  approved `plan_revision` must be the latest rendered revision (`claude-status`
+  shows it as `rev N` and warns when the approval is behind it; a revision
+  listed without a snapshot was never rendered and doesn't count): if a later
+  one exists, it was never approved, so STOP and send the human to `/plan-issue <issue#>
+  revise` to approve it.
+- If `acceptance.feature` exists, list the scenarios with
+  `${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --scenarios`. They
+  are what this build must make true, and each one needs a full-stack spec
+  (`${CLAUDE_PLUGIN_ROOT}/reference/plan-review.md`).
+- **A feature approved before `acceptance.feature` existed** has none. Build it
+  as approved: take acceptance from `plan.md` (and `spec.md` if present), skip the
+  acceptance gate in §4 and the PR's Acceptance table, and say so in the PR body.
+  Don't write an `acceptance.feature` after the fact: that would be an unapproved
+  plan change.
 - Stack is up (the profile's **Commands → Boot the dev stack**). Resolve the URL
   with **Commands → Resolve the app's base URL**; never assume a fixed port. If Boot
   is `none`, say so: the Gate 5 smoke drive will be skipped.
@@ -81,6 +95,15 @@ its specs (implementation and specs never in separate commits).
   conventional path, so no mutation or similar score), name those in the PR body;
   that code has coverage only.
 
+**Acceptance specs.** Each scenario's full-stack spec lands in the commit that
+makes it pass: a browser spec in the profile's **Specs → End-to-end / system
+specs** directory, or for `@non-ui` a request/integration spec. Its title or tag
+carries the scenario's reference, the feature number and the id (`042/AC-3` for
+feature 042-export-pdf; `--find-specs` prints each `ref`), and its steps follow the scenario's
+Given/When/Then with the scenario's literal values. Don't weaken a `Then` to make a
+spec pass: if a scenario can't be met as written, STOP and send the plan back
+through `/plan-issue <issue#> revise` for a new revision.
+
 A structural change discovered here (a new layer, a moved responsibility, a changed
 job, message or public signature) goes in the final report and the PR body, not
 silently into the diff.
@@ -105,11 +128,31 @@ which the metrics can't see:
 
 Decide every finding: fix it, or keep the code with a reason. Count them for §5.
 
+**Acceptance gate.** Find each scenario's spec with `${CLAUDE_PLUGIN_ROOT}/bin/plan-review
+--slug <NNN>-<slug> --find-specs --spec-dirs <the profile's spec directories>`. It
+searches for each scenario's reference (`042/AC-3`), not the bare id, because ids
+restart at AC-1 in every feature. Run them with the profile's **Specs → Run
+acceptance specs** command. Every scenario needs one passing spec.
+
+Then revert-proof the new ones: in a scratch worktree at `origin/<default>` (`git
+worktree add --detach`), copy in the new spec files and the test support they need
+(factories, helpers), run them, and read each failure. **Only an assertion failure
+on the scenario's `Then` counts**: an expectation that was not met. A load error,
+a missing class, constant, route or factory, or any error raised before the `Then`
+proves nothing, because it fails whether or not the behaviour exists. Such a spec
+is not revert-proofed: try again with that dependency stubbed in the scratch tree
+only, or report it as not revert-proofed. A spec that passes without the feature
+proves nothing: rewrite it. Remove the scratch worktree after. If the specs can't
+run from a second checkout (for example, the stack mounts only this worktree), say
+so in the PR body and count them as not revert-proofed. If the profile's command
+is `none`, say the gate was skipped.
+
 ## 5. Push, PR, CI
 1. Quality gate green, then push and open a **draft** PR to the default branch. The
    body has: what it does, the architecture, the metrics, a duplication table (if the
    gate reports one), the review findings (fixed and kept, with reasons), changes
-   outside the new area, and prod steps.
+   outside the new area, prod steps, and an **Acceptance** table: scenario id,
+   name, the spec that proves it, pass, and fails-without-feature.
 2. Every prod step is checked, not assumed. If a step depends on a record, say how
    to confirm it exists and is linked as the step needs.
 3. Fix CI (`${CLAUDE_PLUGIN_ROOT}/skills/implement-phase/reference/ci-fix-loop.md`),
@@ -121,6 +164,7 @@ claude-state --slug <NNN>-<slug> --gate build --assert \
   --json '{"pr":{"number":<n>,"url":"<url>"},"ci":"green",
            "metrics":{"mutants_survived":0,"uncovered_changed_lines":0,"not_mutated":<n>},
            "review":{"findings":<n>,"fixed":<n>,"kept":<n>,"missing_code":<n>},
+           "acceptance":{"scenarios":<n>,"specs":<n>,"passing":<n>,"revert_proofed":<n>},
            "structural_changes":<n>}'
 ```
 Fill the `metrics` fields the quality gate reports; omit any it doesn't measure.

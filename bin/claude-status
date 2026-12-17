@@ -27,6 +27,7 @@ require "time"
 require "cgi"
 require "fileutils"
 require "timeout"
+require_relative "../lib/feature_root"
 
 module ClaudeStatus
   module_function
@@ -37,7 +38,13 @@ module ClaudeStatus
 
   # ---- feature detection -------------------------------------------------
 
-  def detect_slug(root, arg)
+  # The feature the branch checked out at dir names, if any.
+  def branch_slug(dir)
+    branch = `git -C #{shq(dir)} rev-parse --abbrev-ref HEAD 2>/dev/null`.strip
+    branch[%r{\Afeature/(.+)\z}, 1] || branch[%r{\Aphase/(.+)-p\d+\z}, 1]
+  end
+
+  def detect_slug(root, arg, fallback: true)
     return arg if arg && !arg.empty?
 
     branch = `git -C #{shq(root)} rev-parse --abbrev-ref HEAD 2>/dev/null`.strip
@@ -50,9 +57,25 @@ module ClaudeStatus
       return cand if Dir.exist?(File.join(root, "specs", cand))
     end
 
-    # fallback: most-recently-modified specs subdir
-    dirs = Dir.glob(File.join(root, "specs", "*")).select { |d| File.directory?(d) }
+    # fallback: the most recently modified feature dir, here or in a feature
+    # worktree (after approval a feature's dir lives only in its worktree)
+    return nil unless fallback
+
+    dirs = Dir.glob(File.join(root, "specs", "*")).select { |d| File.directory?(d) } + worktree_feature_dirs(root)
     dirs.max_by { |d| File.mtime(d) }&.then { |d| File.basename(d) }
+  end
+
+  # specs/<slug> dirs in the repository's feature/* and phase/* worktrees.
+  def worktree_feature_dirs(root)
+    prefix = `git -C #{shq(root)} rev-parse --show-prefix 2>/dev/null`.strip
+    list = `git -C #{shq(root)} worktree list --porcelain 2>/dev/null`
+    list.split("\n\n").map do |entry|
+      top = entry[/^worktree (.+)$/, 1]
+      branch = entry[%r{^branch refs/heads/(.+)$}, 1].to_s
+      slug = branch[%r{\Afeature/(.+)\z}, 1] || branch[%r{\Aphase/(.+)-p\d+\z}, 1]
+      dir = top && slug && File.join(top, prefix, "specs", slug)
+      dir if dir && File.directory?(dir)
+    end.compact
   end
 
   def shq(str)
@@ -391,11 +414,49 @@ module ClaudeStatus
     end
     if (approval = plan["approval"])
       out[:approval_recorded] = approval.fetch("recorded", out[:approval_recorded])
+      out[:approved_revision] = approval["plan_revision"]
+    end
+    if (review = plan["plan"])
+      out[:plan_revision] = review["revision"]
+      out[:scenarios] = review["scenarios"]
     end
     # Warnings describe the prose fallback. Once a gate has spoken they are
     # noise about a source no longer being relied on.
     out[:warnings] = []
     out
+  end
+
+  # The newest revision bin/plan-review rendered, read from the file it writes.
+  # Approval names a revision; a newer one than that was never approved, and
+  # building on it is the 031/039/054 failure this is here to show.
+  def latest_plan_revision(base)
+    # Only a revision whose snapshot exists counts: one withdrawn, or whose
+    # render died before its snapshot landed, was never on the page to approve
+    # (bin/plan-review's previous_revision skips it the same way).
+    history = read_json(File.join(base, "plan-review", "revisions.json"))
+    return nil unless history.is_a?(Array)
+
+    history.map { |h| as_int(h.is_a?(Hash) ? h["revision"] : nil) }.compact
+           .select { |n| File.directory?(File.join(base, "plan-review", "rev-#{n}", "src")) }.max
+  end
+
+  # A revision stated by a model can arrive as "3"; read it as 3, and anything
+  # that isn't a whole number as nil, rather than crash the whole status run.
+  def as_int(value)
+    value.is_a?(Integer) ? value : Integer(value.to_s, exception: false)
+  end
+
+  def revision_warning(orch, latest)
+    return nil unless latest && orch[:approval_recorded]
+    approved = as_int(orch[:approved_revision])
+    return "approval names no plan revision; the latest is rev #{latest}" unless approved
+    if approved > latest
+      return "approval names plan rev #{approved}, which was never rendered (the latest is rev #{latest}): " \
+             "re-approve a rendered revision"
+    end
+    return nil if approved == latest
+
+    "plan rev #{latest} is newer than the approved rev #{approved}: re-approve before building"
   end
 
   def overlay_qa_state(qa, doc)
@@ -409,6 +470,8 @@ module ClaudeStatus
     gate_state = read_gate_state(base)
     orch = overlay_plan_state(parse_orchestration(read(File.join(base, "orchestration-log.md"))),
                               gate_state[:plan])
+    orch[:latest_revision] = latest_plan_revision(base)
+    (w = revision_warning(orch, orch[:latest_revision])) && orch[:warnings] += [w]
     tasks = parse_tasks(read(File.join(base, "tasks.md")))
     qa = overlay_qa_state(parse_qa(read(File.join(base, "QA-REPORT.md"))), gate_state[:qa])
     state = parse_state(read(File.join(root, ".planning", "STATE.md")))
@@ -465,11 +528,14 @@ module ClaudeStatus
     issue = o[:issue] ? "issue ##{o[:issue][:number]}" : "no issue"
     lines << "  #{d[:slug]}  ·  #{issue}  ·  #{d[:lane] || '—'} lane"
     lines << "  " + ("─" * 68)
-    lines << "  PLAN      #{mark(d[:plan_present])} plan.md#{d[:spec_present] ? ' · spec.md' : ''}#{o[:runs].positive? ? " (#{o[:runs]} run(s))" : ''}"
+    rev = o[:latest_revision] ? " · rev #{o[:latest_revision]}" : ""
+    rev += " · #{o[:scenarios]} scenario(s)" if o[:scenarios]
+    lines << "  PLAN      #{mark(d[:plan_present])} plan.md#{d[:spec_present] ? ' · spec.md' : ''}#{rev}#{o[:runs].positive? ? " (#{o[:runs]} run(s))" : ''}"
     findings = "#{count_label(o[:blockers])} blocker(s), #{count_label(o[:concerns])} concern(s)"
     adv = o[:adversary_ran] ? "ran — #{o[:verdict] || 'see log'} · #{findings}" : "not run"
     lines << "  ADVERSARY #{mark(o[:adversary_ran])} #{adv}"
-    lines << "  APPROVAL  #{mark(o[:approval_recorded])} #{o[:approval_recorded] ? 'recorded' : 'not recorded'}"
+    approved = o[:approved_revision] ? " (rev #{o[:approved_revision]})" : ""
+    lines << "  APPROVAL  #{mark(o[:approval_recorded])} #{o[:approval_recorded] ? "recorded#{approved}" : 'not recorded'}"
     lines << "  SOURCE    #{o[:source] == 'state' ? '📄 status/state/plan.json (gate-stated)' : '📝 orchestration-log.md (parsed prose)'}"
     Array(o[:warnings]).each { |w| lines << "  ⚠️  #{w}" }
     lines << "  " + ("─" * 68)
@@ -657,11 +723,13 @@ module ClaudeStatus
         <h1>#{h(d[:slug])} <span class="pill #{(d[:lane] == 'HEAVY') ? 'heavy' : ''}">#{h(d[:lane] || 'lane ?')}</span></h1>
         <p class="sub">Issue #{issue_link}#{o[:issue] && o[:issue][:title] ? " — #{h(o[:issue][:title])}" : ''}</p>
 
+        #{Array(o[:warnings]).map { |w| "<div class=\"callout\">⚠️ #{h(w)}</div>" }.join}
+
         <h2>Pipeline gates</h2>
         <div class="gates">
           #{gate.call(d[:plan_present], 'Planning', "plan.md#{d[:spec_present] ? ' + spec.md' : ''} present · #{o[:runs]} run(s)")}
           #{gate.call(o[:adversary_ran], 'Adversary review', o[:adversary_ran] ? h(o[:verdict] || 'ran') : 'not run')}
-          #{gate.call(o[:approval_recorded], 'Approval / integration branch', o[:approval_recorded] ? 'recorded' : 'pending')}
+          #{gate.call(o[:approval_recorded] && !revision_warning(o, o[:latest_revision]), 'Approval / integration branch', o[:approval_recorded] ? "recorded#{o[:approved_revision] ? " · plan rev #{h(o[:approved_revision].to_s)}" : ''}" : 'pending')}
           #{gate.call(d[:qa][:verdict] == 'READY', 'QA acceptance', d[:qa][:verdict] ? h(d[:qa][:verdict]) : 'not run')}
         </div>
         #{(o[:blockers].to_i.positive? || o[:concerns].to_i.positive?) ? "<div class=\"callout\">Adversary logged #{o[:blockers]} blocker mention(s) and #{o[:concerns]} concern mention(s) — see orchestration-log.md.</div>" : ''}
@@ -696,8 +764,20 @@ module ClaudeStatus
     argv.delete("--github")
     slug_arg = argv.find { |a| !a.start_with?("-") }
 
-    root = proj_root
-    slug = detect_slug(root, slug_arg)
+    # The checkout that holds the feature, resolved as bin/plan-review and
+    # bin/claude-state do: the current directory (the feature worktree) when it
+    # has the feature, else the project dir. Reading the main checkout from a
+    # worktree missed revisions rendered there after approval.
+    # The slug: the argument, else the one the current directory's branch names
+    # (never the newest specs/* dir there, which may be another feature), else
+    # the project dir's. Its checkout comes from lib/feature_root.rb.
+    cwd = Dir.pwd
+    slug = slug_arg && !slug_arg.empty? ? slug_arg : nil
+    cand = branch_slug(cwd)
+    slug ||= cand if cand && FeatureRoot.holds?(FeatureRoot.find(cand), cand)
+    slug ||= detect_slug(proj_root, nil)
+    root = slug ? FeatureRoot.find(slug) : proj_root
+    FeatureRoot.adopt_status(root, slug) if slug
     if slug.nil? || !Dir.exist?(File.join(root, "specs", slug))
       warn "claude-status: no feature detected (looked for a feature/* branch or specs/* dir)."
       return 0

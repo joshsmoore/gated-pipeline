@@ -44,6 +44,7 @@
 require "json"
 require "time"
 require "fileutils"
+require_relative "../lib/feature_root"
 
 module ClaudeState
   SCHEMA = 1
@@ -54,6 +55,14 @@ module ClaudeState
   def proj_root
     root = ENV["CLAUDE_PROJECT_DIR"]
     root && !root.empty? ? root : Dir.pwd
+  end
+
+  # The checkout that holds this feature (see lib/feature_root.rb; bin/plan-review
+  # and bin/claude-status resolve it the same way).
+  def root_for(slug)
+    root = FeatureRoot.find(slug)
+    FeatureRoot.adopt_status(root, slug)
+    root
   end
 
   # "true"/"false"/"null" and numerics become their JSON types; everything else
@@ -138,7 +147,7 @@ module ClaudeState
     raise ArgumentError, "--gate is REQUIRED (plan | skeleton | build | qa | phase-N)" if gate.empty?
     raise ArgumentError, "--gate must match plan | skeleton | build | qa | phase-N, got #{gate.inspect}" unless gate.match?(GATE_PATTERN)
 
-    root = proj_root
+    root = root_for(slug)
     feature_dir = File.join(root, "specs", slug)
     raise ArgumentError, "specs/#{slug} does not exist under #{root}" unless Dir.exist?(feature_dir)
 

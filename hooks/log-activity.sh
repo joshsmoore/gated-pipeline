@@ -37,6 +37,29 @@ if [ -z "$slug" ] || [ ! -d "$proj/specs/$slug" ]; then
   [ -n "$cand" ] && slug=$(basename "$cand")
 fi
 
+# A session working in the feature's worktree (.claude/worktrees/<slug>), or in
+# any directory below it, writes there: claude-status reads the checkout that
+# holds the feature (lib/feature_root.rb), the current directory's nearest
+# parent with specs/<slug> first, so the log has to follow it.
+cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)
+if [ -n "$cwd" ] && [ -d "$cwd" ]; then
+  wbranch=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  wslug=""
+  case "$wbranch" in
+    feature/*) wslug="${wbranch#feature/}" ;;
+    phase/*)   tmp="${wbranch#phase/}"; wslug="${tmp%-p[0-9]*}" ;;
+  esac
+  dir="$cwd"
+  while [ -n "$wslug" ] && [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -d "$dir/specs/$wslug" ]; then
+      proj="$dir"
+      slug="$wslug"
+      break
+    fi
+    dir=$(dirname "$dir")
+  done
+fi
+
 # ---- choose log file ----
 if [ -n "$slug" ] && [ -d "$proj/specs/$slug" ]; then
   dir="$proj/specs/$slug/status"
