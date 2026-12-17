@@ -33,7 +33,8 @@ command inside the stack** when that is set).
 - `specs/<NNN>-<slug>/plan.md` exists, and `claude-status <slug>` shows the lane
   as SKELETON with approval recorded. When `plan-review/revisions.json` exists, the
   approved `plan_revision` must be the latest in it: if a later revision exists,
-  it was never approved, so STOP and send the human back to `/plan-issue`.
+  it was never approved, so STOP and send the human to `/plan-issue <issue#>
+  revise` to approve it.
 - If `acceptance.feature` exists, list the scenarios with
   `${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --scenarios`. They
   are what this build must make true, and each one needs a full-stack spec
@@ -98,7 +99,7 @@ specs** directory, or for `@non-ui` a request/integration spec. Its title or tag
 carries the scenario id (`AC-3`), and its steps follow the scenario's
 Given/When/Then with the scenario's literal values. Don't weaken a `Then` to make a
 spec pass: if a scenario can't be met as written, STOP and send the plan back
-through `/plan-issue` for a new revision.
+through `/plan-issue <issue#> revise` for a new revision.
 
 A structural change discovered here (a new layer, a moved responsibility, a changed
 job, message or public signature) goes in the final report and the PR body, not

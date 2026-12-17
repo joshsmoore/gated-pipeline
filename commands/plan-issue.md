@@ -13,13 +13,32 @@ Read `.claude/pipeline.md` (the pipeline profile). If it's missing, stop and tel
 the user to copy the plugin's `templates/pipeline.md` there.
 
 `$ARGUMENTS` (required): a GitHub issue number or URL, optionally followed by
-`comments`.
+`comments` or `revise`.
 
 **Re-entry while halted.** If the feature dir for this issue already exists with
 `plan-review/artifact.json`, no approval is recorded, and either `comments` was
 passed or the human says to process, read or apply their comments, go straight
 to §6b: do not re-fetch, re-route or re-plan from scratch. The same applies when
 this session is told that a comment was sent to Claude on the plan artifact.
+
+**Re-entry after approval.** If approval is recorded and either `revise` was
+passed or the human, `/build-feature` or `/implement-phase` says the approved plan
+needs to change (a scenario can't be met as written, a class has to move), do not
+re-fetch, re-route or re-plan from scratch, and don't touch the feature branch or
+worktree. Run the change as a new round in the feature dir, from the feature
+worktree. If a revision newer than the approved one already exists (rendered
+but never approved), go straight to step 5 for it.
+1. Claim the plan lease (§5b).
+2. Edit only the sources the change needs, and log the reason in the run-log.
+3. If it touches a scenario, the design or the phases, re-run the adversary scoped
+   to the change (§5).
+4. Render the next revision with §5b, with a note that starts "After approval:"
+   and says what was wrong and what changed. Update the artifact.
+5. Return to §6 for approval of the new revision. The earlier approval no longer
+   covers what gets built: `claude-status` warns until the new one is recorded.
+6. On approval, record `approval.plan_revision` again as §7 does, rewrite the
+   issue's acceptance block, and stop. Skip §7's branch and worktree setup: they
+   already exist.
 
 ## Tooling
 - **Issue + PR reads/writes:** `gh` (`gh issue view --comments`, `gh api`); a
@@ -311,10 +330,12 @@ line of the diff, a question. This step turns those comments into the next
 revision. It needs the artifacts tools (`read_comments`, `reply_comment`,
 `resolve_comment`); without them, say so and ask for the feedback in chat.
 
-0. **Hold the plan lease** (§5b) before reading or editing anything. Refused:
-   STOP, and tell the human another session is working on this plan. A comment
-   notification that arrives in a session that does not hold the lease is
-   reported to the human, not processed.
+0. **Hold the plan lease** (§5b) before reading or editing anything. A comment
+   notification (the live path: it arrives in the session that created the
+   artifact, which gave the lease back at the last HALT) means try to claim it
+   now. Claimed: process the comments. Refused: another session is working on
+   this plan, so STOP, report the comment to the human and leave it for that
+   session.
    **Watch the artifact.** Call `watch` with the slug from
    `plan-review/artifact.json`. Comments the human sends to Claude go live only
    to the local session that created the artifact; `watch` arms live delivery
@@ -467,5 +488,6 @@ they asked for and what changed), and return to §6.
 
 **After approval, a change is a new revision.** If implementation shows the
 approved plan is wrong (a scenario cannot be met as written, a class has to move),
-stop and come back here: edit the sources, render a revision, and get it approved
-before building on it. Then update the issue's acceptance block to match.
+stop and run `/plan-issue <issue#> revise` (see **Re-entry after approval** at the
+top): it edits the sources, renders a revision and gets it approved before
+anything is built on it, then updates the issue's acceptance block.

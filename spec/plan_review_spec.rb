@@ -197,6 +197,26 @@ RSpec.describe PlanReview do
       expect(File.read(File.join(review, "index.html"))).to include("-One commit.").and include("+Three commits.")
     end
 
+    it "names the revision a diff is really against when one was withdrawn" do
+      publish("first draft")
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nTwo commits.\n")
+      publish("second")
+      FileUtils.rm_rf(File.join(review, "rev-2"))
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nThree commits.\n")
+      publish("third")
+      history = JSON.parse(File.read(File.join(review, "revisions.json")))
+      expect(history.map { |h| h["base"] }).to eq([nil, 1, 1])
+    end
+
+    it "finds its revisions when the project path holds glob characters" do
+      odd = File.join(root, "pr1 [v2] {x}")
+      FileUtils.mkdir_p(File.join(odd, "specs"))
+      FileUtils.mv(dir, File.join(odd, "specs", "099-x"))
+      ENV["CLAUDE_PROJECT_DIR"] = odd
+      publish("first draft")
+      expect { expect(described_class.run(["--slug", "099-x", "--note", "again"])).to eq(1) }.to output(/nothing changed since rev 1/).to_stderr
+    end
+
     it "never reuses the number of a withdrawn revision" do
       publish("first draft")
       File.write(File.join(dir, "plan.md"), "# Plan\n\nTwo commits.\n")
@@ -311,6 +331,29 @@ RSpec.describe PlanReview do
           .to output(/git merge-base failed/).to_stderr
       end
 
+      it "reads the diff whatever the user's git config says" do
+        git("config", "diff.external", "false")
+        git("config", "diff.mnemonicPrefix", "true")
+        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: exports\" do end\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "spec")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
+      end
+
+      it "keeps a non-ASCII spec path as written" do
+        File.write(File.join(root, "spec", "system", "café_spec.rb"), "it \"AC-1: exports\" do end\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "spec")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/café_spec.rb"])
+      end
+
+      it "treats an added line starting with ++ as content" do
+        File.write(File.join(root, "spec", "system", "export_spec.rb"), "x = 1\n++ y\nit \"AC-1: exports\" do end\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "spec")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
+      end
+
       it "matches the id exactly" do
         File.write(File.join(root, "spec", "system", "x_spec.rb"), 'it "MAC-1, AC-12 and AC-2a" do end')
         expect(found["missing"]).to eq(%w[AC-1 AC-2])
@@ -330,6 +373,14 @@ RSpec.describe PlanReview do
       allow(described_class).to receive(:render).and_call_original
       publish("again")
       expect(File).to exist(File.join(review, "index.html"))
+    end
+
+    it "takes a non-ASCII note when the shell has no locale" do
+      script = File.expand_path("../bin/plan-review", __dir__)
+      env = { "PATH" => ENV["PATH"], "HOME" => ENV["HOME"], "CLAUDE_PROJECT_DIR" => root }
+      _out, err, status = Open3.capture3(env, RbConfig.ruby, script, "--slug", "099-x", "--note", "First draft — review…", unsetenv_others: true)
+      expect([status.exitstatus, err]).to eq([0, ""])
+      expect(JSON.parse(File.read(File.join(review, "revisions.json"), mode: "r:UTF-8")).last["note"]).to eq("First draft — review…")
     end
 
     it "reads non-ASCII Gherkin when the shell has no locale" do

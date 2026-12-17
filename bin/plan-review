@@ -169,14 +169,16 @@ module PlanReview
   # The newest frozen revision below n, or nil. Revisions can have gaps (one
   # withdrawn after a concurrent edit), so "n - 1" may not exist.
   def previous_revision(review_dir, n)
-    Dir.glob(File.join(review_dir, "rev-*", "src")).map { |p| p[%r{rev-(\d+)/src\z}, 1]&.to_i }.compact.select { |r| r < n }.max
+    # Globs run relative to review_dir: a [ ] { } * ? in the project path would
+    # otherwise be read as pattern syntax and match nothing.
+    Dir.glob("rev-*/src", base: review_dir).map { |p| p[%r{\Arev-(\d+)/src\z}, 1]&.to_i }.compact.select { |r| r < n }.max
   end
 
   # One past the highest number ever used, on disk or in the history. A
   # withdrawn revision's number is never reused: an approval names a number, and
   # it must keep meaning the content that was approved.
   def next_revision(review_dir)
-    on_disk = Dir.glob(File.join(review_dir, "rev-*")).map { |p| p[/rev-(\d+)\z/, 1]&.to_i }.compact
+    on_disk = Dir.glob("rev-*", base: review_dir).map { |p| p[/\Arev-(\d+)\z/, 1]&.to_i }.compact
     history_path = File.join(review_dir, "revisions.json")
     recorded = File.file?(history_path) ? JSON.parse(read_text(history_path)).map { |h| h["revision"].to_i } : []
     (on_disk + recorded).max.to_i + 1
@@ -229,10 +231,10 @@ module PlanReview
       n = entry["revision"]
       src = File.join(review_dir, "rev-#{n}", "src")
       after = pending[n] || (Dir.exist?(src) ? read_sources(src) : nil)
-      next entry.merge("diffs" => {}) unless after
+      next entry.merge("base" => nil, "diffs" => {}, "missing" => true) unless after
 
       prev = previous_revision(review_dir, n)
-      entry.merge("diffs" => prev ? diffs(read_sources(File.join(review_dir, "rev-#{prev}", "src")), after) : {})
+      entry.merge("base" => prev, "diffs" => prev ? diffs(read_sources(File.join(review_dir, "rev-#{prev}", "src")), after) : {})
     end
   end
 
@@ -251,6 +253,9 @@ module PlanReview
   end
 
   def run(argv)
+    # With no locale, Ruby tags arguments as binary; a note with "—" or "…" then
+    # fails to encode as JSON. Arguments are UTF-8 text.
+    argv = argv.map { |a| utf8(a) }
     opts = {}
     OptionParser.new do |o|
       o.on("--slug SLUG") { |v| opts[:slug] = v }
@@ -377,11 +382,21 @@ module PlanReview
     merge_base = git!(root, "merge-base", base, "HEAD").strip
     added = Hash.new { |h, k| h[k] = [] }
     file = nil
-    git!(root, "diff", "--relative", "-U0", "--no-color", "--diff-filter=AMR", merge_base, "--", *dirs).each_line do |line|
-      if line.start_with?("+++ ")
-        file = line.chomp[%r{\A\+\+\+ (?:b/)?(.*)\z}, 1]
-        file = nil if file == "/dev/null"
-      elsif file && line.start_with?("+")
+    in_header = false
+    # Plain unified diff whatever the user's git config: no external diff tool
+    # (difftastic), fixed a/ b/ prefixes (not mnemonic ones). Header lines are
+    # read only between "diff --git" and the first "@@", so an added line that
+    # itself starts with "++ " is content, not a file name.
+    git!(root, "diff", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+         "--relative", "-U0", "--diff-filter=AMR", merge_base, "--", *dirs).each_line do |line|
+      if line.start_with?("diff --git ")
+        in_header = true
+        file = nil
+      elsif in_header && line.start_with?("+++ ")
+        file = line.chomp.sub(/\t\z/, "")[%r{\A\+\+\+ b/(.*)\z}, 1]
+      elsif line.start_with?("@@")
+        in_header = false
+      elsif !in_header && file && line.start_with?("+")
         added[file] << line[1..-1]
       end
     end
@@ -393,7 +408,8 @@ module PlanReview
   end
 
   def git!(root, *args)
-    out, err, status = Open3.capture3("git", "-C", root, *args)
+    # core.quotePath=false: a non-ASCII path is printed as itself, not "\303\251".
+    out, err, status = Open3.capture3("git", "-C", root, "-c", "core.quotePath=false", *args)
     raise "git #{args.first} failed: #{utf8(err).strip}" unless status.success?
 
     utf8(out)
@@ -433,7 +449,7 @@ module PlanReview
 
     history_path = File.join(review_dir, "revisions.json")
     history = File.file?(history_path) ? JSON.parse(read_text(history_path)) : []
-    history << { "revision" => revision, "at" => Time.now.utc.iso8601, "note" => note,
+    history << { "revision" => revision, "base" => prev, "at" => Time.now.utc.iso8601, "note" => note,
                  "changed" => changed.keys, "scenarios" => parsed["scenarios"].size }
     history.last["comments"] = comments unless comments.empty?
 
@@ -579,11 +595,11 @@ module PlanReview
 
       const history = () => D.history.slice().reverse().map(h =>
         '<div class="rev"><h3>Rev ' + h.revision + (h === last ? ' <span class="pill p1">current</span>' : "") + '</h3><div><div>' + esc(h.note) + '</div><div class="muted">' + esc(h.at.replace("T", " ").replace("Z", " UTC")) +
-        " · " + h.scenarios + " scenarios · " + (h.revision === 1 ? "first draft" : "changed: " + esc((h.changed || []).join(", ") || "nothing")) + "</div>" +
-        commentsHtml(h.comments) + (h.revision > 1 ? diffsHtml(h.diffs, false) : "") + "</div></div>").join('<hr style="border:0;border-top:1px solid var(--line);margin:18px 0">');
+        " · " + h.scenarios + " scenarios · " + (h.missing ? "snapshot withdrawn, no diff" : h.base == null ? "first draft" : "changed since rev " + h.base + ": " + esc((h.changed || []).join(", ") || "nothing")) + "</div>" +
+        commentsHtml(h.comments) + (h.base != null ? diffsHtml(h.diffs, false) : "") + "</div></div>").join('<hr style="border:0;border-top:1px solid var(--line);margin:18px 0">');
 
       const sections = [];
-      sections.push(["changes", last.revision > 1 ? "Changes since rev " + (last.revision - 1) : "Changes", commentsHtml(last.comments) + (last.revision > 1 ? diffsHtml(last.diffs, true) : '<p class="muted">This is the first revision. From the next one on, this section shows what changed. Comment anywhere on this page to ask for a change.</p>')]);
+      sections.push(["changes", last.base != null ? "Changes since rev " + last.base : "Changes", commentsHtml(last.comments) + (last.base != null ? diffsHtml(last.diffs, true) : '<p class="muted">This is the first revision. From the next one on, this section shows what changed. Comment anywhere on this page to ask for a change.</p>')]);
       for (const [f, id, label] of sources) sections.push([id, label, f === "acceptance.feature" ? useCases() : '<div class="md">' + md(D.sources[f]) + "</div>"]);
       sections.push(["history", "Revisions", history()]);
 
@@ -592,7 +608,7 @@ module PlanReview
       const p1 = D.scenarios.filter(s => s.priority === "P1").length;
       document.getElementById("figs").innerHTML = [
         [last.revision, "revision"], [D.scenarios.length, "use cases (" + p1 + " P1)"],
-        [last.revision > 1 ? Object.keys(last.diffs).length : "–", "files changed this round"]
+        [last.base != null ? Object.keys(last.diffs).length : "–", "files changed this round"]
       ].map(([n, l]) => "<div><b>" + esc(n) + "</b><span>" + esc(l) + "</span></div>").join("");
       document.getElementById("nav").innerHTML = sections.map(([id, label]) => '<a href="#' + id + '">' + esc(label) + "</a>").join("");
       document.getElementById("main").innerHTML = sections.map(([id, label, html]) => '<section id="' + id + '"><div class="wrap"><h2>' + esc(label) + "</h2>" + html + "</div></section>").join("");

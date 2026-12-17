@@ -69,7 +69,8 @@ resolution. Record the chosen model and PR base for the §7 summary.
   Read if present: `design.md`, `spec.md`, `data-model.md`, `contracts/`,
   `research.md`, `quickstart.md`.
   The approved `plan_revision` (in `claude-status`) must be the latest in
-  `plan-review/revisions.json`; if a later revision exists unapproved, STOP.
+  `plan-review/revisions.json`; if a later revision exists unapproved, STOP and send
+  the human to `/plan-issue <issue#> revise` to approve it.
 - **Preflight (STOP on any failure):**
   - Working tree is clean. A dirty tree from a half-finished task silently rides into
     the next task's commit and breaks the one-commit-per-task invariant.
