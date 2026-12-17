@@ -238,6 +238,32 @@ RSpec.describe ClaudeStatus do
     end
   end
 
+  describe ".revision_warning" do
+    def warning(approved, latest, recorded: true)
+      described_class.revision_warning({ approval_recorded: recorded, approved_revision: approved }, latest)
+    end
+
+    it "says nothing when the approved revision is the latest" do
+      expect(warning(3, 3)).to be_nil
+    end
+
+    it "warns when a revision newer than the approved one exists" do
+      expect(warning(2, 3)).to eq("plan rev 3 is newer than the approved rev 2: re-approve before building")
+    end
+
+    it "warns when an approval names no revision" do
+      expect(warning(nil, 2)).to include("names no plan revision")
+    end
+
+    it "says nothing before approval" do
+      expect(warning(nil, 2, recorded: false)).to be_nil
+    end
+
+    it "says nothing for a plan made before plan-review existed" do
+      expect(warning(nil, nil)).to be_nil
+    end
+  end
+
   describe ".read" do
     # regen-status.sh runs this tool with output discarded and `|| true`, so an
     # encoding crash under a hook/CI shell with no `LANG` silently stopped

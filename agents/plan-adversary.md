@@ -17,6 +17,9 @@ tell the user to copy the plugin's `templates/pipeline.md` there.
 ## Inputs you will be given
 - The plan under review — either an inline plan, or a path to `plan.md` (and, for
   heavy-lane features, `spec.md`, `data-model.md`, `contracts/`, `research.md`).
+- `acceptance.feature` (the use cases in Gherkin) and `design.md` (flow diagrams,
+  code design, acceptance coverage table). See
+  `${CLAUDE_PLUGIN_ROOT}/reference/plan-review.md` for what each must contain.
 - The originating GitHub issue (number or text).
 - The phase decomposition the orchestrator proposes (the list of phases and each
   phase's projected size), if available.
@@ -94,6 +97,27 @@ for example:
 - Is every prod step checked, including any record it assumes exists?
 - Did routing opt out without a listed reason, or stay SKELETON when the work must
   deploy in separate steps?
+
+## Acceptance critique (every lane)
+The scenarios decide QA's verdict, so a gap here ships as a pass.
+- **Every acceptance bullet in the issue body and its comments maps to a
+  scenario.** Quote any bullet with no scenario: that is a `blocker`.
+- **Each `Then` names an observable outcome** with its literal value (copy,
+  count, file, URL, row). A vague `Then` ("it works", "the right message") is a
+  `concern`.
+- **Every failure path in the design has a scenario** for what the user sees.
+- **Every scenario has a planned full-stack spec** in the acceptance coverage
+  table, with the task or commit that adds it. A missing one is a `blocker`. A
+  `@non-ui` tag on something a browser can observe is a `concern`: it swaps the
+  browser proof for a cheaper one.
+- **Each planned spec would fail without the feature.** If it asserts something
+  already true on the default branch, or something the test setup produces itself,
+  it proves nothing: `concern`.
+- **The diagrams agree with the code design and the scenarios.** A flow branch
+  with no scenario, or a class in a sequence diagram that the design table lacks,
+  is a `concern`.
+- **Numbers in steps are checked.** A count or limit copied from the issue that the
+  code doesn't bear out is a `blocker`: nobody can meet the criterion.
 
 ## Phasing critique (when a decomposition is provided)
 - Is any phase projected **over the profile's Branching → Phase size hard limit**

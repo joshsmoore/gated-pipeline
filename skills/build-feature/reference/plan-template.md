@@ -8,6 +8,11 @@ it is `none`) must be green before every push.
 
 Stop A: review | skip (skip only if this adds no new classes)
 Estimated size: <n> lines
+Plan revision: <N> (the review page: `plan-review/index.html`, published as the
+feature's plan artifact)
+
+Use cases: `acceptance.feature` (the acceptance contract). Diagrams, code design and
+the acceptance coverage table: `design.md`. Open questions: `questions.md`.
 
 ## Verified facts this plan rests on
 Each is re-derived from the code, with the class or method named. Nothing from memory.
@@ -41,7 +46,10 @@ The question, the timebox, and the result once run.
 ## Order of work (commits)
 0. Skeleton: every class above with real names, signatures and empty bodies;
    migrations written. Stop for the architecture review.
-1. <layer> with specs.
+1. <layer> with specs. Serves: AC-<n>.
+N. The full-stack specs for AC-<n>, AC-<m>, in the commit that makes them pass, or
+   the last commit at the latest. Every scenario in `acceptance.feature` is
+   named by exactly one commit here.
 
 ## Gates
 - Quality gate green (for example: lint, specs, changed-line coverage, zero
@@ -49,6 +57,8 @@ The question, the timebox, and the result once run.
 - Duplication pairs touching new code (if the gate reports them): one line each in
   the PR body, extract or keep.
 - Local gates: code review, test integrity, shared-surface specs, smoke.
+- Acceptance suite green: every `@AC-<n>` has a full-stack spec carrying its id,
+  and each new one fails with the feature's code reverted.
 
 ## Prod steps
 Each with how to confirm it worked, and any record it assumes exists. Check each

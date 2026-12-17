@@ -391,11 +391,32 @@ module ClaudeStatus
     end
     if (approval = plan["approval"])
       out[:approval_recorded] = approval.fetch("recorded", out[:approval_recorded])
+      out[:approved_revision] = approval["plan_revision"]
+    end
+    if (review = plan["plan"])
+      out[:plan_revision] = review["revision"]
+      out[:scenarios] = review["scenarios"]
     end
     # Warnings describe the prose fallback. Once a gate has spoken they are
     # noise about a source no longer being relied on.
     out[:warnings] = []
     out
+  end
+
+  # The newest revision bin/plan-review rendered, read from the file it writes.
+  # Approval names a revision; a newer one than that was never approved, and
+  # building on it is the 031/039/054 failure this is here to show.
+  def latest_plan_revision(base)
+    history = read_json(File.join(base, "plan-review", "revisions.json"))
+    history.is_a?(Array) ? history.map { |h| h["revision"] }.compact.max : nil
+  end
+
+  def revision_warning(orch, latest)
+    return nil unless latest && orch[:approval_recorded]
+    return "approval names no plan revision; the latest is rev #{latest}" unless orch[:approved_revision]
+    return nil if orch[:approved_revision] >= latest
+
+    "plan rev #{latest} is newer than the approved rev #{orch[:approved_revision]}: re-approve before building"
   end
 
   def overlay_qa_state(qa, doc)
@@ -409,6 +430,8 @@ module ClaudeStatus
     gate_state = read_gate_state(base)
     orch = overlay_plan_state(parse_orchestration(read(File.join(base, "orchestration-log.md"))),
                               gate_state[:plan])
+    orch[:latest_revision] = latest_plan_revision(base)
+    (w = revision_warning(orch, orch[:latest_revision])) && orch[:warnings] += [w]
     tasks = parse_tasks(read(File.join(base, "tasks.md")))
     qa = overlay_qa_state(parse_qa(read(File.join(base, "QA-REPORT.md"))), gate_state[:qa])
     state = parse_state(read(File.join(root, ".planning", "STATE.md")))
@@ -465,11 +488,14 @@ module ClaudeStatus
     issue = o[:issue] ? "issue ##{o[:issue][:number]}" : "no issue"
     lines << "  #{d[:slug]}  ·  #{issue}  ·  #{d[:lane] || '—'} lane"
     lines << "  " + ("─" * 68)
-    lines << "  PLAN      #{mark(d[:plan_present])} plan.md#{d[:spec_present] ? ' · spec.md' : ''}#{o[:runs].positive? ? " (#{o[:runs]} run(s))" : ''}"
+    rev = o[:latest_revision] ? " · rev #{o[:latest_revision]}" : ""
+    rev += " · #{o[:scenarios]} scenario(s)" if o[:scenarios]
+    lines << "  PLAN      #{mark(d[:plan_present])} plan.md#{d[:spec_present] ? ' · spec.md' : ''}#{rev}#{o[:runs].positive? ? " (#{o[:runs]} run(s))" : ''}"
     findings = "#{count_label(o[:blockers])} blocker(s), #{count_label(o[:concerns])} concern(s)"
     adv = o[:adversary_ran] ? "ran — #{o[:verdict] || 'see log'} · #{findings}" : "not run"
     lines << "  ADVERSARY #{mark(o[:adversary_ran])} #{adv}"
-    lines << "  APPROVAL  #{mark(o[:approval_recorded])} #{o[:approval_recorded] ? 'recorded' : 'not recorded'}"
+    approved = o[:approved_revision] ? " (rev #{o[:approved_revision]})" : ""
+    lines << "  APPROVAL  #{mark(o[:approval_recorded])} #{o[:approval_recorded] ? "recorded#{approved}" : 'not recorded'}"
     lines << "  SOURCE    #{o[:source] == 'state' ? '📄 status/state/plan.json (gate-stated)' : '📝 orchestration-log.md (parsed prose)'}"
     Array(o[:warnings]).each { |w| lines << "  ⚠️  #{w}" }
     lines << "  " + ("─" * 68)
@@ -661,7 +687,7 @@ module ClaudeStatus
         <div class="gates">
           #{gate.call(d[:plan_present], 'Planning', "plan.md#{d[:spec_present] ? ' + spec.md' : ''} present · #{o[:runs]} run(s)")}
           #{gate.call(o[:adversary_ran], 'Adversary review', o[:adversary_ran] ? h(o[:verdict] || 'ran') : 'not run')}
-          #{gate.call(o[:approval_recorded], 'Approval / integration branch', o[:approval_recorded] ? 'recorded' : 'pending')}
+          #{gate.call(o[:approval_recorded], 'Approval / integration branch', o[:approval_recorded] ? "recorded#{o[:approved_revision] ? " · plan rev #{o[:approved_revision]}" : ''}" : 'pending')}
           #{gate.call(d[:qa][:verdict] == 'READY', 'QA acceptance', d[:qa][:verdict] ? h(d[:qa][:verdict]) : 'not run')}
         </div>
         #{(o[:blockers].to_i.positive? || o[:concerns].to_i.positive?) ? "<div class=\"callout\">Adversary logged #{o[:blockers]} blocker mention(s) and #{o[:concerns]} concern mention(s) — see orchestration-log.md.</div>" : ''}

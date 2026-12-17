@@ -1,0 +1,175 @@
+# frozen_string_literal: true
+
+require "rspec"
+require "tmpdir"
+require "json"
+require "fileutils"
+
+# bin/plan-review freezes each plan round as a numbered revision and renders it
+# with a diff against the round before, so the human reviews changes, not rereads.
+load File.expand_path("../bin/plan-review", __dir__)
+
+RSpec.describe PlanReview do
+  let(:feature) do
+    <<~GHERKIN
+      Feature: Export a resume
+
+        @AC-1 @P1
+        Scenario: Export to PDF
+          Given a saved resume
+          When I click "Export PDF"
+          Then a PDF downloads
+
+        @AC-2 @P2 @non-ui
+        Scenario: Export job retries
+          Given the renderer fails once
+          When the export job runs
+          Then it retries and succeeds
+    GHERKIN
+  end
+
+  describe ".parse" do
+    subject(:scenarios) { described_class.parse(feature)["scenarios"] }
+
+    it "reads the id, priority and layer from each scenario's tags" do
+      expect(scenarios.map { |s| s.slice("id", "priority", "layer") }).to eq(
+        [{ "id" => "AC-1", "priority" => "P1", "layer" => "ui" },
+         { "id" => "AC-2", "priority" => "P2", "layer" => "non-ui" }]
+      )
+    end
+
+    it "collects the steps under each scenario" do
+      expect(scenarios.first["steps"]).to eq(['Given a saved resume', 'When I click "Export PDF"', "Then a PDF downloads"])
+    end
+  end
+
+  describe ".lint" do
+    def errors_for(text)
+      described_class.lint(described_class.parse(text))
+    end
+
+    it "passes a well-formed feature" do
+      expect(errors_for(feature)).to be_empty
+    end
+
+    it "flags a scenario with no id" do
+      expect(errors_for(feature.sub("@AC-1 ", ""))).to include(a_string_matching(/no @AC-<n> id/))
+    end
+
+    it "flags a scenario with no priority" do
+      expect(errors_for(feature.sub(" @P1", ""))).to include(a_string_matching(/no priority tag/))
+    end
+
+    it "flags a duplicated id" do
+      expect(errors_for(feature.sub("@AC-2", "@AC-1"))).to include("@AC-1 is used by 2 scenarios")
+    end
+
+    it "flags a scenario with no Then" do
+      expect(errors_for(feature.sub("Then a PDF downloads", "And a PDF downloads"))).to include(a_string_matching(/no Then step/))
+    end
+  end
+
+  describe ".run" do
+    let(:root) { Dir.mktmpdir }
+    let(:dir) { File.join(root, "specs", "099-x") }
+    let(:review) { File.join(dir, "plan-review") }
+
+    before do
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, "acceptance.feature"), feature)
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nOne commit.\n")
+      ENV["CLAUDE_PROJECT_DIR"] = root
+    end
+
+    after { ENV.delete("CLAUDE_PROJECT_DIR") }
+
+    def publish(note)
+      expect { described_class.run(["--slug", "099-x", "--note", note]) }.to output.to_stdout
+    end
+
+    it "writes revision 1 with a snapshot of its sources" do
+      publish("first draft")
+      expect(File.read(File.join(review, "rev-1", "src", "plan.md"))).to include("One commit.")
+    end
+
+    it "puts the diff against the previous revision into the next page" do
+      publish("first draft")
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nTwo commits.\n")
+      publish("split the work")
+      html = File.read(File.join(review, "index.html"))
+      expect(html).to include("-One commit.").and include("+Two commits.")
+    end
+
+    it "keeps every earlier revision's diff on the page" do
+      publish("first draft")
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nTwo commits.\n")
+      publish("split the work")
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nThree commits.\n")
+      publish("split again")
+      expect(File.read(File.join(review, "index.html"))).to include("+Two commits.").and include("+Three commits.")
+    end
+
+    it "records each revision's note in the history" do
+      publish("first draft")
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nTwo commits.\n")
+      publish("split the work")
+      history = JSON.parse(File.read(File.join(review, "revisions.json")))
+      expect(history.map { |h| [h["revision"], h["note"], h["changed"]] }).to eq([[1, "first draft", %w[acceptance.feature plan.md]], [2, "split the work", ["plan.md"]]])
+    end
+
+    it "records the review comments a revision answers and shows them on the page" do
+      publish("first draft")
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nTwo commits.\n")
+      file = File.join(root, "comments.json")
+      File.write(file, JSON.generate([{ "thread" => "t1", "author" => "Josh", "where" => "AC-1",
+                                        "comment" => "10s is too tight", "disposition" => "applied",
+                                        "response" => "Budget raised to 15s", "extra" => "dropped" }]))
+      expect { described_class.run(["--slug", "099-x", "--note", "comments", "--comments", file]) }.to output.to_stdout
+      history = JSON.parse(File.read(File.join(review, "revisions.json")))
+      expect(history.last["comments"]).to eq([{ "thread" => "t1", "author" => "Josh", "where" => "AC-1",
+                                                "comment" => "10s is too tight", "disposition" => "applied",
+                                                "response" => "Budget raised to 15s" }])
+      expect(File.read(File.join(review, "index.html"))).to include("Budget raised to 15s")
+    end
+
+    it "refuses a comment with an unknown disposition" do
+      file = File.join(root, "comments.json")
+      File.write(file, JSON.generate([{ "thread" => "t1", "disposition" => "done", "response" => "x" }]))
+      expect { expect(described_class.run(["--slug", "099-x", "--note", "x", "--comments", file])).to eq(1) }
+        .to output(/disposition must be one of/).to_stderr
+    end
+
+    it "refuses a comment with no response" do
+      file = File.join(root, "comments.json")
+      File.write(file, JSON.generate([{ "thread" => "t1", "disposition" => "applied" }]))
+      expect { expect(described_class.run(["--slug", "099-x", "--note", "x", "--comments", file])).to eq(1) }
+        .to output(/no response/).to_stderr
+    end
+
+    it "diffs against the nearest earlier revision when one was withdrawn" do
+      publish("first draft")
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nTwo commits.\n")
+      publish("second")
+      FileUtils.rm_rf(File.join(review, "rev-2"))
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nThree commits.\n")
+      publish("third")
+      expect(File.read(File.join(review, "index.html"))).to include("-One commit.").and include("+Three commits.")
+    end
+
+    it "refuses a revision in which nothing changed" do
+      publish("first draft")
+      expect { expect(described_class.run(["--slug", "099-x", "--note", "again"])).to eq(1) }.to output(/nothing changed/).to_stderr
+    end
+
+    it "refuses to render a feature that fails lint" do
+      File.write(File.join(dir, "acceptance.feature"), feature.sub("@AC-1 ", ""))
+      expect { expect(described_class.run(["--slug", "099-x", "--note", "x"])).to eq(1) }.to output(/failed lint/).to_stderr
+    end
+
+    it "keeps a closing script tag in a source from ending the page's data block" do
+      File.write(File.join(dir, "plan.md"), "</script><b>x</b>\n")
+      publish("first draft")
+      expect(File.read(File.join(review, "index.html"))).not_to include("</script><b>")
+    end
+  end
+end

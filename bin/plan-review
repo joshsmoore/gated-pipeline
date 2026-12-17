@@ -1,0 +1,426 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# bin/plan-review — freeze a plan revision and render the one page the human
+# reviews it on: use cases, rendered Mermaid diagrams, code design, open
+# questions, and the diff of every revision against the one before.
+#
+# WHY THIS EXISTS. Plans were reviewed as prose in the chat and in plan.md, and
+# a change between rounds was visible only if the human remembered the last
+# version. Retrospectives kept finding approvals that landed on one revision
+# while a later one was built (031 L3, 039 L5, 054 L1). This tool makes every
+# round a numbered, frozen revision: the sources are snapshotted, the page shows
+# exactly what changed in each round, and `approval.plan_revision` can name the
+# revision the human actually approved.
+#
+# Sources, read from specs/<slug>/ (each is optional except acceptance.feature):
+#   acceptance.feature  Gherkin use cases: the acceptance contract.
+#   design.md           Mermaid flow diagrams and the code design.
+#   questions.md        Open questions and suggestions for the human.
+#   plan.md, tasks.md, spec.md
+#
+# Usage:
+#   plan-review --slug <slug> --note "<what changed and why>"   freeze and render rev N+1
+#               [--comments <file.json>]   the review comments this revision answers
+#   plan-review --slug <slug> --lint                            check the Gherkin only
+#   plan-review --slug <slug> --scenarios                       print scenarios as JSON
+#
+# Output, under specs/<slug>/plan-review/:
+#   rev-<N>/src/      the frozen sources of each revision (the diffs come from these)
+#   revisions.json    each revision's number, time, note and changed files
+#   index.html        the page: one self-contained document, published as the
+#                     feature's plan artifact and overwritten by each revision
+# Prints {revision, page, changed, scenarios} as JSON.
+#
+# --comments takes a JSON array, one object per comment thread on the plan
+# artifact that this revision dealt with:
+#   {"thread": "<id>", "author": "<name>", "where": "<anchor label or quote>",
+#    "comment": "<what they asked>", "disposition": "applied|answered|declined|needs-human",
+#    "response": "<what was done, or why not>"}
+# The page shows them under the revision, so the reviewer can check each of their
+# comments against the diff that answered it.
+#
+# Exit codes: 0 ok · 1 lint failed or nothing changed · 2 usage/environment error.
+
+require "json"
+require "fileutils"
+require "open3"
+require "optparse"
+require "time"
+require "cgi"
+require "tmpdir"
+
+module PlanReview
+  SOURCES = %w[acceptance.feature design.md questions.md plan.md spec.md tasks.md].freeze
+  # Page sections, in reading order: [source file, anchor, heading].
+  SECTIONS = [
+    ["acceptance.feature", "use-cases", "Use cases"],
+    ["design.md", "design", "Design"],
+    ["questions.md", "questions", "Open questions"],
+    ["plan.md", "plan", "Plan"],
+    ["tasks.md", "tasks", "Tasks"],
+    ["spec.md", "spec", "Spec"]
+  ].freeze
+  SCENARIO_RE = /\A\s*(Scenario Outline|Scenario Template|Scenario|Example):\s*(.*)\z/
+  ID_RE = /\A@AC-\d+[a-z]?\z/
+  DISPOSITIONS = %w[applied answered declined needs-human].freeze
+  COMMENT_FIELDS = %w[thread author where comment disposition response].freeze
+  PRIORITY_RE = /\A@P[123]\z/
+
+  module_function
+
+  # Parse just enough Gherkin to lint it and list its scenarios.
+  def parse(text)
+    feature = nil
+    pending_tags = []
+    scenarios = []
+    text.each_line.with_index(1) do |raw, lineno|
+      line = raw.strip
+      next if line.empty? || line.start_with?("#")
+
+      if line.start_with?("@")
+        pending_tags.concat(line.split(/\s+/).take_while { |t| t.start_with?("@") })
+      elsif line =~ /\AFeature:\s*(.*)\z/
+        feature = Regexp.last_match(1)
+        pending_tags = []
+      elsif (m = SCENARIO_RE.match(line))
+        scenarios << { "name" => m[2], "line" => lineno, "tags" => pending_tags, "steps" => [] }
+        pending_tags = []
+      elsif line =~ /\A(Background|Rule):/
+        pending_tags = []
+      elsif scenarios.any? && line =~ /\A(Given|When|Then|And|But|\*)\s/
+        scenarios.last["steps"] << line
+      end
+    end
+    scenarios.each do |s|
+      s["id"] = s["tags"].find { |t| ID_RE.match?(t) }&.delete_prefix("@")
+      s["priority"] = s["tags"].find { |t| PRIORITY_RE.match?(t) }&.delete_prefix("@")
+      s["layer"] = s["tags"].include?("@non-ui") ? "non-ui" : "ui"
+    end
+    { "feature" => feature, "scenarios" => scenarios }
+  end
+
+  def lint(parsed)
+    errors = []
+    errors << "no `Feature:` line" unless parsed["feature"]
+    errors << "no scenarios" if parsed["scenarios"].empty?
+    seen = Hash.new(0)
+    parsed["scenarios"].each do |s|
+      where = "line #{s['line']} (#{s['name']})"
+      errors << "#{where}: no @AC-<n> id tag" unless s["id"]
+      errors << "#{where}: no priority tag (@P1, @P2 or @P3)" unless s["priority"]
+      errors << "#{where}: no Then step" unless s["steps"].any? { |st| st.start_with?("Then") }
+      seen[s["id"]] += 1 if s["id"]
+    end
+    seen.each { |id, n| errors << "@#{id} is used by #{n} scenarios" if n > 1 }
+    errors
+  end
+
+  # Read and check a --comments file. Returns [comments, errors].
+  def load_comments(path)
+    return [[], []] unless path
+
+    list = JSON.parse(File.read(path))
+    return [[], ["--comments must hold a JSON array"]] unless list.is_a?(Array)
+
+    errors = []
+    list.each_with_index do |c, i|
+      unless c.is_a?(Hash)
+        errors << "comment #{i + 1}: not an object"
+        next
+      end
+      errors << "comment #{i + 1}: no thread id" if c["thread"].to_s.empty?
+      unless DISPOSITIONS.include?(c["disposition"])
+        errors << "comment #{i + 1}: disposition must be one of #{DISPOSITIONS.join(', ')}"
+      end
+      errors << "comment #{i + 1}: no response" if c["response"].to_s.strip.empty?
+    end
+    [list.map { |c| c.is_a?(Hash) ? c.slice(*COMMENT_FIELDS) : c }, errors]
+  rescue Errno::ENOENT, JSON::ParserError => e
+    [[], ["--comments: #{e.message}"]]
+  end
+
+  # The newest frozen revision below n, or nil. Revisions can have gaps (one
+  # withdrawn after a concurrent edit), so "n - 1" may not exist.
+  def previous_revision(review_dir, n)
+    Dir.glob(File.join(review_dir, "rev-*", "src")).map { |p| p[%r{rev-(\d+)/src\z}, 1]&.to_i }.compact.select { |r| r < n }.max
+  end
+
+  def next_revision(review_dir)
+    Dir.glob(File.join(review_dir, "rev-*")).map { |p| p[/rev-(\d+)\z/, 1]&.to_i }.compact.max.to_i + 1
+  end
+
+  def read_sources(dir)
+    SOURCES.each_with_object({}) do |name, h|
+      path = File.join(dir, name)
+      h[name] = File.read(path) if File.file?(path)
+    end
+  end
+
+  # Unified diff of one source between two revisions. "" when unchanged.
+  def diff(name, old_text, new_text)
+    return "" if old_text == new_text
+
+    Dir.mktmpdir do |tmp|
+      a = File.join(tmp, "a")
+      b = File.join(tmp, "b")
+      File.write(a, old_text.to_s)
+      File.write(b, new_text.to_s)
+      out, = Open3.capture2("diff", "-u", "--label", "rev-prev/#{name}", "--label", "rev-this/#{name}", a, b)
+      out
+    end
+  end
+
+  def diffs(previous, current)
+    (previous.keys | current.keys).each_with_object({}) do |name, h|
+      d = diff(name, previous[name], current[name])
+      h[name] = d unless d.empty?
+    end
+  end
+
+
+  # Every revision with the diff that produced it, newest last.
+  def history_with_diffs(review_dir, history)
+    history.map do |entry|
+      n = entry["revision"]
+      next entry.merge("diffs" => {}) unless Dir.exist?(File.join(review_dir, "rev-#{n}", "src"))
+
+      prev = previous_revision(review_dir, n)
+      after = read_sources(File.join(review_dir, "rev-#{n}", "src"))
+      entry.merge("diffs" => prev ? diffs(read_sources(File.join(review_dir, "rev-#{prev}", "src")), after) : {})
+    end
+  end
+
+  def render(slug:, sources:, history:, parsed:)
+    data = {
+      slug: slug, sources: sources, history: history, scenarios: parsed["scenarios"],
+      feature: parsed["feature"], sections: SECTIONS
+    }
+    json = JSON.generate(data).gsub("</", "<\\/")
+    title = "#{slug} plan review"
+    TEMPLATE
+      .gsub("%%TITLE%%") { CGI.escapeHTML(title) }
+      .sub("%%DATA%%") { json }
+  end
+
+  def run(argv)
+    opts = {}
+    OptionParser.new do |o|
+      o.on("--slug SLUG") { |v| opts[:slug] = v }
+      o.on("--note NOTE") { |v| opts[:note] = v }
+      o.on("--comments FILE") { |v| opts[:comments] = v }
+      o.on("--lint") { opts[:lint] = true }
+      o.on("--scenarios") { opts[:scenarios] = true }
+    end.parse!(argv)
+    abort_usage("--slug is required") unless opts[:slug]
+
+    root = ENV["CLAUDE_PROJECT_DIR"] || Dir.pwd
+    dir = File.join(root, "specs", opts[:slug])
+    feature = File.join(dir, "acceptance.feature")
+    abort_usage("#{feature} not found") unless File.file?(feature)
+
+    parsed = parse(File.read(feature))
+    errors = lint(parsed)
+    unless errors.empty?
+      warn "acceptance.feature failed lint:"
+      errors.each { |e| warn "  - #{e}" }
+      return 1
+    end
+    if opts[:scenarios]
+      puts JSON.pretty_generate(parsed["scenarios"].map { |s| s.slice("id", "priority", "layer", "name", "line") })
+      return 0
+    end
+    return 0 if opts[:lint]
+
+    abort_usage("--note is required: say what changed and why") if opts[:note].to_s.strip.empty?
+    comments, comment_errors = load_comments(opts[:comments])
+    unless comment_errors.empty?
+      comment_errors.each { |e| warn "plan-review: #{e}" }
+      return 1
+    end
+    publish(dir, opts[:slug], opts[:note], parsed, comments)
+  end
+
+
+  def publish(dir, slug, note, parsed, comments = [])
+    review_dir = File.join(dir, "plan-review")
+    FileUtils.mkdir_p(review_dir)
+    revision = next_revision(review_dir)
+    current = read_sources(dir)
+    prev = previous_revision(review_dir, revision)
+    previous = prev ? read_sources(File.join(review_dir, "rev-#{prev}", "src")) : {}
+    changed = diffs(previous, current)
+    if revision > 1 && changed.empty?
+      warn "nothing changed since rev #{revision - 1}; no revision written"
+      return 1
+    end
+
+    history_path = File.join(review_dir, "revisions.json")
+    history = File.file?(history_path) ? JSON.parse(File.read(history_path)) : []
+    history << { "revision" => revision, "at" => Time.now.utc.iso8601, "note" => note,
+                 "changed" => changed.keys, "scenarios" => parsed["scenarios"].size }
+    history.last["comments"] = comments unless comments.empty?
+
+    src = File.join(review_dir, "rev-#{revision}", "src")
+    FileUtils.mkdir_p(src)
+    current.each { |name, text| File.write(File.join(src, name), text) }
+    File.write(history_path, "#{JSON.pretty_generate(history)}\n")
+    page = File.join(review_dir, "index.html")
+    File.write(page, render(slug: slug, sources: current, history: history_with_diffs(review_dir, history), parsed: parsed))
+    puts JSON.generate({ revision: revision, page: page, changed: changed.keys, scenarios: parsed["scenarios"].size })
+    0
+  end
+
+  def abort_usage(msg)
+    warn "plan-review: #{msg}"
+    exit 2
+  end
+
+  TEMPLATE = <<~'HTML'
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>%%TITLE%%</title>
+    <meta name="claude:search" content="A plan review page for one software feature: its use cases written as Gherkin scenarios, flow diagrams, code design, open questions and the plan. Each review round is a numbered revision, and the page shows a line-by-line diff of what changed between revisions. Resembles a design doc with a change log.">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+    <style>
+    :root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0b0f1a,#e7eaf3);--muted:light-dark(#4b5468,#9ba3b8);--zone:light-dark(#eef2ff,#121831);--line:light-dark(#d5dcf0,#252d4a);--brand:#1240e0;--add:light-dark(#e3f5e8,#10301c);--add-ink:light-dark(#0e5a26,#86e3a6);--del:light-dark(#fde8e8,#3a1418);--del-ink:light-dark(#9a1c22,#ffa0a5);--kw:light-dark(#1240e0,#8fa8ff)}
+    :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+    *{box-sizing:border-box;min-width:0}
+    body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+    h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;line-height:1.1;font-weight:600}
+    pre,.scroll{overflow-x:auto}code,pre{font:13.5px/1.5 "JetBrains Mono",ui-monospace,Menlo,monospace}
+    html{scroll-padding-top:64px;scroll-behavior:smooth}
+    @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+    .strip{background:var(--brand);color:#fff;padding:28px 0 22px}
+    .wrap{max-width:1240px;margin:0 auto;padding:0 20px}
+    .strip h1{font-size:clamp(28px,4.5vw,44px);margin:0 0 6px}
+    .strip .sub{opacity:.85;font-size:15px}
+    .note{margin:16px 0 18px;padding:12px 16px;background:rgba(255,255,255,.12);border-left:3px solid #fff;max-width:900px}
+    .figs{display:flex;flex-wrap:wrap;gap:12px 36px}
+    .figs b{display:block;font:600 30px/1 "Space Grotesk",sans-serif}.figs span{font-size:13px;opacity:.85}
+    nav{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+    nav .wrap{display:flex;gap:4px;overflow-x:auto;white-space:nowrap}
+    nav a{flex:none;color:var(--muted);text-decoration:none;padding:14px 12px;font-size:14px;border-bottom:2px solid transparent}
+    nav a:hover,nav a:focus-visible{color:var(--ink);border-bottom-color:var(--brand);outline:none}
+    section{padding:36px 0 12px;border-bottom:1px solid var(--line)}
+    section>.wrap>h2{font-size:28px;margin:0 0 16px}
+    .md h1{font-size:26px}.md h2{font-size:22px;margin-top:28px}.md h3{font-size:18px}
+    .md p,.md li{max-width:75ch}
+    table{border-collapse:collapse;width:100%;margin:12px 0;font-size:15px}th,td{border-bottom:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--zone);font-weight:600}
+    pre{background:var(--zone);border:1px solid var(--line);border-radius:6px;padding:14px}
+    .mermaid{background:var(--zone);border:1px solid var(--line);border-radius:6px;padding:16px;margin:12px 0;text-align:center}
+    .mermaid svg{max-width:100%;height:auto}
+    .g .k{color:var(--kw);font-weight:600}.g .t{color:var(--brand);color:var(--kw)}.g .c{color:var(--muted);font-style:italic}.g .s{color:var(--add-ink)}
+    .pill{display:inline-block;font-size:12px;padding:1px 8px;border-radius:9px;background:var(--zone);border:1px solid var(--line)}
+    .pill.p1{background:var(--brand);color:#fff;border-color:var(--brand)}
+    .diff{padding:0}.diff div{padding:0 14px;white-space:pre}
+    .diff .a{background:var(--add);color:var(--add-ink)}.diff .d{background:var(--del);color:var(--del-ink)}.diff .h{color:var(--muted)}
+    details{border:1px solid var(--line);border-radius:6px;margin:12px 0;background:var(--bg)}
+    summary{cursor:pointer;padding:12px 14px;font-weight:600}
+    details>div{padding:0 14px 6px}
+    .rev{display:grid;grid-template-columns:minmax(0,7em) minmax(0,1fr);gap:4px 16px;align-items:baseline}
+    .rev h3{margin:0;font-size:20px}.muted{color:var(--muted);font-size:14px}
+    .new{color:var(--add-ink);font-weight:600}
+    @media(max-width:600px){table{font-size:13px}.rev{grid-template-columns:1fr}}
+    </style>
+    </head>
+    <body>
+    <header class="strip"><div class="wrap">
+      <h1 id="title">%%TITLE%%</h1>
+      <div class="sub" id="sub"></div>
+      <p class="note" id="note"></p>
+      <div class="figs" id="figs"></div>
+    </div></header>
+    <nav><div class="wrap" id="nav"></div></nav>
+    <main id="main"></main>
+    <script id="data" type="application/json">%%DATA%%</script>
+    <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+    <script>
+    {
+      const D = JSON.parse(document.getElementById("data").textContent);
+      const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+      // The section supplies the heading, so a source's own leading H1 would repeat it.
+      const md = s => { s = s.replace(/^\s*# [^\n]*\n/, ""); return window.marked ? marked.parse(s) : "<pre>" + esc(s) + "</pre>"; };
+      const last = D.history[D.history.length - 1];
+      const sources = D.sections.filter(([f]) => D.sources[f] != null);
+
+      const gherkin = text => text.split("\n").map(line => {
+        const e = esc(line);
+        if (/^\s*#/.test(line)) return '<span class="c">' + e + "</span>";
+        if (/^\s*@/.test(line)) return '<span class="t">' + e + "</span>";
+        return e
+          .replace(/^(\s*)(Feature|Rule|Background|Scenario Outline|Scenario Template|Scenario|Examples|Example):/, '$1<span class="k">$2:</span>')
+          .replace(/^(\s*)(Given|When|Then|And|But|\*)(\s)/, '$1<span class="k">$2</span>$3')
+          .replace(/(&quot;.*?&quot;)/g, '<span class="s">$1</span>');
+      }).join("\n");
+
+      const diffHtml = text => '<pre class="diff">' + text.split("\n").filter((l, i, a) => i < a.length - 1 || l).map(l => {
+        const c = /^(@@|---|\+\+\+)/.test(l) ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "d" : "";
+        return '<div class="' + c + '">' + (esc(l) || " ") + "</div>";
+      }).join("") + "</pre>";
+
+      const diffsHtml = (diffs, open) => {
+        const files = Object.keys(diffs);
+        if (!files.length) return '<p class="muted">No source changed.</p>';
+        return files.map(f => "<details" + (open ? " open" : "") + "><summary>" + esc(f) + "</summary><div>" + diffHtml(diffs[f]) + "</div></details>").join("");
+      };
+
+      const DISP = { applied: "applied", answered: "answered", declined: "not applied", "needs-human": "needs your decision" };
+      const commentsHtml = list => !list || !list.length ? "" :
+        '<h3>Review comments this revision answers</h3><div class="scroll"><table><thead><tr><th>Where</th><th>Comment</th><th>Outcome</th><th>What was done</th></tr></thead><tbody>' +
+        list.map(c => "<tr><td>" + esc(c.where) + "</td><td>" + esc(c.comment) + (c.author ? '<div class="muted">' + esc(c.author) + "</div>" : "") +
+          '</td><td><span class="pill ' + (c.disposition === "applied" ? "p1" : "") + '">' + esc(DISP[c.disposition] || c.disposition) + "</span></td><td>" + esc(c.response) + "</td></tr>").join("") +
+        "</tbody></table></div>";
+
+      const useCases = () => {
+        const rows = D.scenarios.map(s => "<tr><td><b>" + esc(s.id) + '</b></td><td><span class="pill ' + (s.priority === "P1" ? "p1" : "") + '">' + esc(s.priority) + "</span></td><td>" + (s.layer === "non-ui" ? "request / integration spec" : "browser spec") + "</td><td>" + esc(s.name) + "</td></tr>").join("");
+        return '<div class="scroll"><table><thead><tr><th>ID</th><th>Priority</th><th>Proved by</th><th>Scenario</th></tr></thead><tbody>' + rows + "</tbody></table></div>" +
+          '<pre class="g">' + gherkin(D.sources["acceptance.feature"]) + "</pre>";
+      };
+
+      const history = () => D.history.slice().reverse().map(h =>
+        '<div class="rev"><h3>Rev ' + h.revision + (h === last ? ' <span class="pill p1">current</span>' : "") + '</h3><div><div>' + esc(h.note) + '</div><div class="muted">' + esc(h.at.replace("T", " ").replace("Z", " UTC")) +
+        " · " + h.scenarios + " scenarios · " + (h.revision === 1 ? "first draft" : "changed: " + esc((h.changed || []).join(", ") || "nothing")) + "</div>" +
+        commentsHtml(h.comments) + (h.revision > 1 ? diffsHtml(h.diffs, false) : "") + "</div></div>").join('<hr style="border:0;border-top:1px solid var(--line);margin:18px 0">');
+
+      const sections = [];
+      sections.push(["changes", last.revision > 1 ? "Changes since rev " + (last.revision - 1) : "Changes", commentsHtml(last.comments) + (last.revision > 1 ? diffsHtml(last.diffs, true) : '<p class="muted">This is the first revision. From the next one on, this section shows what changed. Comment anywhere on this page to ask for a change.</p>')]);
+      for (const [f, id, label] of sources) sections.push([id, label, f === "acceptance.feature" ? useCases() : '<div class="md">' + md(D.sources[f]) + "</div>"]);
+      sections.push(["history", "Revisions", history()]);
+
+      document.getElementById("sub").textContent = "Plan revision " + last.revision + " · " + last.at.replace("T", " ").replace("Z", " UTC") + (D.feature ? " · " + D.feature : "");
+      document.getElementById("note").textContent = last.note;
+      const p1 = D.scenarios.filter(s => s.priority === "P1").length;
+      document.getElementById("figs").innerHTML = [
+        [last.revision, "revision"], [D.scenarios.length, "use cases (" + p1 + " P1)"],
+        [last.revision > 1 ? Object.keys(last.diffs).length : "–", "files changed this round"]
+      ].map(([n, l]) => "<div><b>" + esc(n) + "</b><span>" + esc(l) + "</span></div>").join("");
+      document.getElementById("nav").innerHTML = sections.map(([id, label]) => '<a href="#' + id + '">' + esc(label) + "</a>").join("");
+      document.getElementById("main").innerHTML = sections.map(([id, label, html]) => '<section id="' + id + '"><div class="wrap"><h2>' + esc(label) + "</h2>" + html + "</div></section>").join("");
+
+      document.querySelectorAll("code.language-mermaid").forEach(c => {
+        const div = document.createElement("div");
+        div.className = "mermaid";
+        div.textContent = c.textContent;
+        c.parentElement.replaceWith(div);
+      });
+      if (window.mermaid) {
+        const t = document.documentElement.dataset.theme;
+        const dark = t ? t === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+        mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default", securityLevel: "strict" });
+        mermaid.run({ querySelector: ".mermaid" }).catch(() => {});
+      }
+      if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+    }
+    </script>
+    </body>
+    </html>
+  HTML
+end
+
+exit PlanReview.run(ARGV) if $PROGRAM_NAME == __FILE__

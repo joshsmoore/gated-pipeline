@@ -30,8 +30,14 @@ command inside the stack** when that is set).
 
 ## 1. Preconditions (STOP if unmet)
 - On `feature/<NNN>-<slug>`, in its worktree, working tree clean.
-- `specs/<NNN>-<slug>/plan.md` exists and `claude-status <slug>` shows the lane
-  as SKELETON with approval recorded.
+- `specs/<NNN>-<slug>/plan.md` and `acceptance.feature` exist, and `claude-status
+  <slug>` shows the lane as SKELETON with approval recorded. The approved
+  `plan_revision` must be the latest in `plan-review/revisions.json`: if a later
+  revision exists, it was never approved, so STOP and send the human back to
+  `/plan-issue`.
+- List the scenarios with `${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug
+  <NNN>-<slug> --scenarios`. They are what this build must make true, and each one
+  needs a full-stack spec (`${CLAUDE_PLUGIN_ROOT}/reference/plan-review.md`).
 - Stack is up (the profile's **Commands → Boot the dev stack**). Resolve the URL
   with **Commands → Resolve the app's base URL**; never assume a fixed port. If Boot
   is `none`, say so: the Gate 5 smoke drive will be skipped.
@@ -81,6 +87,14 @@ its specs (implementation and specs never in separate commits).
   conventional path, so no mutation or similar score), name those in the PR body;
   that code has coverage only.
 
+**Acceptance specs.** Each scenario's full-stack spec lands in the commit that
+makes it pass: a browser spec in the profile's **Specs → End-to-end / system
+specs** directory, or for `@non-ui` a request/integration spec. Its title or tag
+carries the scenario id (`AC-3`), and its steps follow the scenario's
+Given/When/Then with the scenario's literal values. Don't weaken a `Then` to make a
+spec pass: if a scenario can't be met as written, STOP and send the plan back
+through `/plan-issue` for a new revision.
+
 A structural change discovered here (a new layer, a moved responsibility, a changed
 job, message or public signature) goes in the final report and the PR body, not
 silently into the diff.
@@ -105,11 +119,22 @@ which the metrics can't see:
 
 Decide every finding: fix it, or keep the code with a reason. Count them for §5.
 
+**Acceptance gate.** Find each scenario's spec (`grep -rl "AC-<n>\b"` over the
+profile's spec directories) and run them with the profile's **Specs → Run
+acceptance specs** command. Every scenario needs one passing spec. Then
+revert-proof the new ones: in a scratch worktree at `origin/<default>` (`git
+worktree add --detach`), copy in only the new spec files and the test support they
+need, run them, and confirm each one fails. Remove the scratch worktree after. If
+the specs can't run from a second checkout (for example, the stack mounts only this
+worktree), say so in the PR body and count those specs as not revert-proofed. A spec that passes without the feature proves nothing:
+rewrite it. If the profile's command is `none`, say the gate was skipped.
+
 ## 5. Push, PR, CI
 1. Quality gate green, then push and open a **draft** PR to the default branch. The
    body has: what it does, the architecture, the metrics, a duplication table (if the
    gate reports one), the review findings (fixed and kept, with reasons), changes
-   outside the new area, and prod steps.
+   outside the new area, prod steps, and an **Acceptance** table: scenario id,
+   name, the spec that proves it, pass, and fails-without-feature.
 2. Every prod step is checked, not assumed. If a step depends on a record, say how
    to confirm it exists and is linked as the step needs.
 3. Fix CI (`${CLAUDE_PLUGIN_ROOT}/skills/implement-phase/reference/ci-fix-loop.md`),
@@ -121,6 +146,7 @@ claude-state --slug <NNN>-<slug> --gate build --assert \
   --json '{"pr":{"number":<n>,"url":"<url>"},"ci":"green",
            "metrics":{"mutants_survived":0,"uncovered_changed_lines":0,"not_mutated":<n>},
            "review":{"findings":<n>,"fixed":<n>,"kept":<n>,"missing_code":<n>},
+           "acceptance":{"scenarios":<n>,"specs":<n>,"passing":<n>,"revert_proofed":<n>},
            "structural_changes":<n>}'
 ```
 Fill the `metrics` fields the quality gate reports; omit any it doesn't measure.

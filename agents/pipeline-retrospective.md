@@ -26,6 +26,8 @@ tell the user to copy the plugin's `templates/pipeline.md` there.
 - `status/status.json` — parsed pipeline state + the activity summary.
 - `status/activity.jsonl` — every logged tool call (incl. subagent attribution).
 - `QA-REPORT.md` — the acceptance verdict and any blockers found at the gate.
+- `acceptance.feature` and `plan-review/revisions.json` — the use cases, and each
+  plan revision with the note saying what changed and why.
 - Optionally `plan.md` / `spec.md` and the GitHub issue.
 
 Read what exists; some features (LIGHT lane) won't have all of these.
@@ -48,7 +50,13 @@ Read what exists; some features (LIGHT lane) won't have all of these.
    that wasn't pinned (metrics should have caught it). The second kind is a gate
    defect. Report the counts so features can be compared, and say whether Stop A or
    Stop B changed anything.
-5. **Record quality.** Did the artifacts actually capture what happened, or are
+5. **Acceptance drift.** Compare the approved revision's scenarios with what QA
+   ran. A scenario added, reworded or weakened after approval without a new
+   revision, a scenario that QA proved only by hand, or a bug QA found that no
+   scenario described: each says which planning rule would have caught it. Count
+   the plan revisions, and say which review rounds changed scenarios rather than
+   wording.
+6. **Record quality.** Did the artifacts actually capture what happened, or are
    there gaps that made *this* review hard? Missing telemetry is itself a finding.
 
 ## Output — write `specs/<slug>/RETROSPECTIVE.md`

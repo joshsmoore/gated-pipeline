@@ -31,14 +31,16 @@ Output ALL THREE. This is the human's entire view of the phase.
 
 ## 2. UAT (how to accept this phase)
 
-Derive the user-facing acceptance checks for THIS phase from `spec.md` (Success
-Criteria / acceptance scenarios) and `quickstart.md` when present, else from `plan.md`
-and the phase's own tasks. **Every acceptance criterion gets a row** — a criterion with
+Derive the user-facing acceptance checks for THIS phase from the `acceptance.feature`
+scenarios its tasks serve (one row per `@AC-<n>`, titled with the id), else from
+`spec.md` (Success Criteria / acceptance scenarios) and `quickstart.md` when present,
+else from `plan.md` and the phase's own tasks. **Every acceptance criterion gets a row** — a criterion with
 no task and no row is exactly where bugs hide.
 
 List each as a concrete, human-runnable check (what to do → what to observe), tagged:
 
-- ✅ **verified** — covered by an automated test; name the spec. Only use this tag if
+- ✅ **verified** — covered by an automated test; name the spec. For an `@AC-<n>`
+  row that means its full-stack spec, carrying the id, ran green in this phase. Only use this tag if
   the spec actually asserts the behavior. A spec that exists but asserts nothing
   load-bearing is 🟡, not ✅.
 - 🟡 **manual** — needs a human in the running app/browser; give the exact steps.
