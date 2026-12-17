@@ -491,6 +491,13 @@ RSpec.describe PlanReview do
         expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
       end
 
+      it "does not count an older example copied with a spec used as a template" do
+        FileUtils.cp(File.join(root, "spec", "system", "old_spec.rb"), File.join(root, "spec", "system", "new_spec.rb"))
+        File.open(File.join(root, "spec", "system", "new_spec.rb"), "a") { |f| f.write("it \"AC-2: retries\" do end\n") }
+        expect(found["scenarios"].map { |r| [r["id"], r["files"]] })
+          .to eq([["AC-1", []], ["AC-2", ["spec/system/new_spec.rb"]]])
+      end
+
       it "does not count an older example this branch only reworded" do
         File.write(File.join(root, "spec", "system", "old_spec.rb"), "it \"AC-1: an older feature, reworded\" do end\n")
         git("add", "-A")
@@ -582,6 +589,24 @@ RSpec.describe PlanReview do
       out, err, status = Open3.capture3(env, RbConfig.ruby, script, "--slug", "099-x", "--scenarios", unsetenv_others: true)
       expect([status.exitstatus, err]).to eq([0, ""])
       expect(JSON.parse(out).size).to eq(2)
+    end
+
+    it "freezes the heavy lane's data model and contracts with each revision" do
+      File.write(File.join(dir, "data-model.md"), "# Data model\n\nexports.status\n")
+      FileUtils.mkdir_p(File.join(dir, "contracts"))
+      File.write(File.join(dir, "contracts", "export.yaml"), "openapi: 3.1.0\n")
+      expect { described_class.run(["--slug", "099-x", "--note", "one"]) }.to output.to_stdout
+      File.write(File.join(dir, "data-model.md"), "# Data model\n\nexports.state\n")
+      expect { described_class.run(["--slug", "099-x", "--note", "two"]) }.to output(/"changed":\["data-model.md"\]/).to_stdout
+      expect(File.read(File.join(review, "rev-1", "src", "contracts", "export.yaml"))).to eq("openapi: 3.1.0\n")
+      expect(File.read(File.join(review, "index.html"))).to include("Contract: export.yaml")
+    end
+
+    it "never reuses a number another checkout of the repo already made" do
+      system("git", "-C", root, "init", "-q", out: File::NULL)
+      expect { described_class.run(["--slug", "099-x", "--note", "one"]) }.to output.to_stdout
+      FileUtils.rm_rf(review)
+      expect { described_class.run(["--slug", "099-x", "--note", "elsewhere"]) }.to output(/"revision":2/).to_stdout
     end
 
     describe "project root" do

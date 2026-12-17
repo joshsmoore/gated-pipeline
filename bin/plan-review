@@ -63,7 +63,12 @@ require "cgi"
 require "tmpdir"
 
 module PlanReview
-  SOURCES = %w[acceptance.feature design.md questions.md plan.md spec.md tasks.md].freeze
+  # Everything a lane's planning writes and the build reads, so an approved
+  # revision freezes all of it: the heavy lane's data model, research, quickstart
+  # and every file under contracts/ (read as "contracts/<path>") included.
+  SOURCES = %w[acceptance.feature design.md questions.md plan.md spec.md tasks.md
+               data-model.md research.md quickstart.md].freeze
+  CONTRACTS = "contracts"
   # Page sections, in reading order: [source file, anchor, heading].
   SECTIONS = [
     ["acceptance.feature", "use-cases", "Use cases"],
@@ -71,7 +76,10 @@ module PlanReview
     ["questions.md", "questions", "Open questions"],
     ["plan.md", "plan", "Plan"],
     ["tasks.md", "tasks", "Tasks"],
-    ["spec.md", "spec", "Spec"]
+    ["spec.md", "spec", "Spec"],
+    ["data-model.md", "data-model", "Data model"],
+    ["research.md", "research", "Research"],
+    ["quickstart.md", "quickstart", "Quickstart"]
   ].freeze
   SCENARIO_RE = /\A\s*(Scenario Outline|Scenario Template|Scenario|Example):\s*(.*)\z/
   ID_RE = /\A@AC-\d+[a-z]?\z/
@@ -210,11 +218,15 @@ module PlanReview
   # One past the highest number ever used, on disk or in the history. A
   # withdrawn revision's number is never reused: an approval names a number, and
   # it must keep meaning the content that was approved.
-  def next_revision(review_dir)
+  # One past the highest number used anywhere: on disk, in revisions.json, or
+  # in the counter beside the lease (shared by every checkout of the repo), so
+  # two checkouts can never both make a "rev 4".
+  def next_revision(review_dir, shared = nil)
     on_disk = Dir.glob("rev-*", base: review_dir).map { |p| p[/\Arev-(\d+)\z/, 1]&.to_i }.compact
     history_path = File.join(review_dir, "revisions.json")
     recorded = File.file?(history_path) ? JSON.parse(read_text(history_path)).map { |h| h["revision"].to_i } : []
-    (on_disk + recorded).max.to_i + 1
+    counter = shared && File.file?(File.join(shared, "last-revision")) ? read_text(File.join(shared, "last-revision")).to_i : 0
+    (on_disk + recorded + [counter]).max.to_i + 1
   end
 
   # Every file is read as UTF-8 whatever the locale (a hook or CI shell often has
@@ -229,9 +241,17 @@ module PlanReview
   end
 
   def read_sources(dir)
-    SOURCES.each_with_object({}) do |name, h|
+    names = SOURCES + Dir.glob("#{CONTRACTS}/**/*", base: dir).sort
+    names.each_with_object({}) do |name, h|
       path = File.join(dir, name)
       h[name] = read_text(path) if File.file?(path)
+    end
+  end
+
+  # The page's sections: the fixed ones, then one per contract file.
+  def sections_for(sources)
+    SECTIONS + sources.keys.grep(%r{\A#{CONTRACTS}/}).map do |name|
+      [name, "contract-#{name.delete_prefix("#{CONTRACTS}/").gsub(/[^A-Za-z0-9]+/, '-')}", "Contract: #{name.delete_prefix("#{CONTRACTS}/")}"]
     end
   end
 
@@ -274,7 +294,7 @@ module PlanReview
   def render(slug:, sources:, history:, parsed:)
     data = {
       slug: slug, sources: sources, history: history, scenarios: parsed["scenarios"],
-      feature: parsed["feature"], sections: SECTIONS
+      feature: parsed["feature"], sections: sections_for(sources)
     }
     # Every < > & as a \u escape: inside the data <script>, "</" would end it and
     # "<!--" followed by "<script" would stop its real end tag from closing it.
@@ -349,7 +369,7 @@ module PlanReview
              "until #{holder['expires']}); pass --lease <token> if it is yours, or ask the human"
         next 1
       end
-      publish(dir, opts[:slug], opts[:note], parsed, comments)
+      publish(dir, opts[:slug], opts[:note], parsed, comments, shared)
     end
   end
 
@@ -441,9 +461,10 @@ module PlanReview
   # can prove this feature's scenarios. A file is credited with an id when the
   # file's count of it went up since the merge base with base (committed or not;
   # renames followed, so a moved file is compared with its old self) and at
-  # least one added line holding it is not a copy of a line removed from the
-  # spec dirs. A reworded older example keeps its file's count; one moved, or
-  # cut into a new file, reappears as the line it was. Changes outside the spec
+  # least one added line holding it is not a copy of an id line that existed at
+  # the merge base (in the spec dirs, or in a file moved in or deleted). A
+  # reworded older example keeps its file's count; one moved, copied with a
+  # template, or cut into a new file reappears as the line it was. Changes outside the spec
   # dirs never matter, and planning files (specs/<feature>/) are never specs.
   def new_ids_by_file(root, base, dirs)
     merge_base = git!(root, "merge-base", base, "HEAD").strip
@@ -470,23 +491,21 @@ module PlanReview
       in_dirs?(new, dirs) && planning.none? { |d| new.start_with?(d) } && File.file?(File.join(root, new))
     end
 
-    base_texts = blobs_at(top, merge_base, (pairs.values.compact + deleted).uniq)
-    removed = Hash.new(0) # id-bearing lines taken out of the spec dirs
-    deleted.each { |f| id_lines(base_texts[f].to_s).each { |l| removed[l] += 1 } }
-    changes = pairs.map do |new, old|
+    # Every id-bearing line that existed at the merge base in the spec dirs, or
+    # in a file moved in or deleted: an added line identical to one of them was
+    # moved or copied (a spec used as a template), not written for this feature.
+    specs = dirs.map { |d| d.empty? ? (prefix.empty? ? "." : prefix) : "#{prefix}#{d}" }
+    base_paths = git!(top, "ls-tree", "-r", "--name-only", merge_base, "--", *specs).split("\n")
+    base_texts = blobs_at(top, merge_base, (base_paths + pairs.values.compact + deleted).uniq)
+    existing = base_texts.values.flat_map { |t| id_lines(t) }.to_h { |l| [l, true] }
+
+    pairs.each_with_object({}) do |(new, old), out|
       before = id_lines(old ? base_texts[old].to_s : "")
       now = id_lines(read_text(File.join(root, new)))
-      gone_here = tally(before)
-      now.each { |l| gone_here[l] -= 1 }
-      gone_here.each { |l, n| removed[l] += n if n.positive? }
-      [new, before, now]
-    end
-
-    changes.each_with_object({}) do |(new, before, now), out|
       kept = tally(before)
       fresh = now.reject { |l| kept[l].positive? && (kept[l] -= 1) >= 0 }
       grew = count_ids(now.join("\n")).select { |id, n| n > count_ids(before.join("\n"))[id] }.keys
-      written = fresh.reject { |l| removed[l].positive? && (removed[l] -= 1) >= 0 }
+      written = fresh.reject { |l| existing[l] }
       out[new] = grew.select { |id| written.any? { |l| l.scan(SPEC_ID_RE).flatten.include?(id.delete_prefix("AC-")) } }
     end
   end
@@ -576,10 +595,10 @@ module PlanReview
     2
   end
 
-  def publish(dir, slug, note, parsed, comments = [])
+  def publish(dir, slug, note, parsed, comments = [], shared = nil)
     review_dir = File.join(dir, "plan-review")
     FileUtils.mkdir_p(review_dir)
-    revision = next_revision(review_dir)
+    revision = next_revision(review_dir, shared)
     current = read_sources(dir)
     prev = previous_revision(review_dir, revision)
     previous = prev ? read_sources(File.join(review_dir, "rev-#{prev}", "src")) : {}
@@ -604,10 +623,17 @@ module PlanReview
     staging = "#{src}.tmp"
     FileUtils.rm_rf(staging)
     FileUtils.mkdir_p(staging)
-    current.each { |name, text| File.write(File.join(staging, name), text) }
+    current.each do |name, text|
+      FileUtils.mkdir_p(File.dirname(File.join(staging, name)))
+      File.write(File.join(staging, name), text)
+    end
     write_atomic(page, html)
     write_atomic(history_path, "#{JSON.pretty_generate(history)}\n")
     File.rename(staging, src)
+    if shared
+      FileUtils.mkdir_p(shared)
+      write_atomic(File.join(shared, "last-revision"), "#{revision}\n")
+    end
     puts JSON.generate({ revision: revision, page: page, changed: changed.keys, scenarios: parsed["scenarios"].size })
     0
   end
@@ -744,7 +770,8 @@ module PlanReview
 
       const sections = [];
       sections.push(["changes", last.base != null ? "Changes since rev " + last.base : "Changes", commentsHtml(last.comments) + (last.base != null ? diffsHtml(last.diffs, true) : '<p class="muted">This is the first revision. From the next one on, this section shows what changed. Comment anywhere on this page to ask for a change.</p>')]);
-      for (const [f, id, label] of sources) sections.push([id, label, f === "acceptance.feature" ? useCases() : '<div class="md">' + md(D.sources[f]) + "</div>"]);
+      for (const [f, id, label] of sources) sections.push([id, label, f === "acceptance.feature" ? useCases()
+        : /\.md$/.test(f) ? '<div class="md">' + md(D.sources[f]) + "</div>" : "<pre>" + esc(D.sources[f]) + "</pre>"]);
       sections.push(["history", "Revisions", history()]);
 
       document.getElementById("sub").textContent = "Plan revision " + last.revision + " · " + last.at.replace("T", " ").replace("Z", " UTC") + (D.feature ? " · " + D.feature : "");

@@ -122,18 +122,6 @@ module ClaudeState
     File.join(root, "specs", slug, "status", "state", "#{gate}.json")
   end
 
-  # Copy each gate file the main checkout has and the worktree lacks.
-  def seed_state(main, root, slug)
-    from = File.dirname(state_path(main, slug, "plan"))
-    to = File.dirname(state_path(root, slug, "plan"))
-    Dir.glob("*.json", base: from).each do |f|
-      next if File.exist?(File.join(to, f))
-
-      FileUtils.mkdir_p(to)
-      FileUtils.cp(File.join(from, f), File.join(to, f))
-    end
-  end
-
   def load_existing(path)
     return {} unless File.exist?(path)
 
@@ -162,14 +150,6 @@ module ClaudeState
     feature_dir = File.join(root, "specs", slug)
     raise ArgumentError, "specs/#{slug} does not exist under #{root}" unless Dir.exist?(feature_dir)
 
-    # status/ is gitignored, so a feature worktree starts with no gate state while
-    # the main checkout holds the plan gate's. Seed the worktree's missing gate
-    # files from the main checkout, and mirror each write back there, so neither
-    # checkout shows half a gate.
-    main = proj_root
-    mirror = File.expand_path(main) != File.expand_path(root) && Dir.exist?(File.join(main, "specs", slug))
-    seed_state(main, root, slug) if mirror
-
     path = state_path(root, slug, gate)
     doc = load_existing(path)
 
@@ -196,11 +176,6 @@ module ClaudeState
 
     FileUtils.mkdir_p(File.dirname(path))
     File.write(path, "#{JSON.pretty_generate(doc)}\n")
-    if mirror
-      main_path = state_path(main, slug, gate)
-      FileUtils.mkdir_p(File.dirname(main_path))
-      File.write(main_path, "#{JSON.pretty_generate(doc)}\n")
-    end
 
     if opts[:assert]
       unless File.exist?(path) && (JSON.parse(File.read(path, mode: "r:UTF-8")) rescue nil)

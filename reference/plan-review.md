@@ -87,6 +87,10 @@ ${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --note "<what changed 
 
 It lints `acceptance.feature` (and refuses to render a failing one), snapshots
 every source into `plan-review/rev-<N>/src/`, and rewrites `plan-review/index.html`.
+The sources are `acceptance.feature`, `design.md`, `questions.md`, `plan.md`,
+`spec.md`, `tasks.md`, and on the heavy lane `data-model.md`, `research.md`,
+`quickstart.md` and every file under `contracts/`, so an approval covers all of
+what the build reads.
 That one page holds everything, in this order:
 
 1. **Changes since rev N-1**: a unified diff of every source that changed (on
@@ -150,7 +154,10 @@ claim it to process comments. Rendering also takes an exclusive
 lock. The lease and the lock live in the repository's shared git dir
 (`<git-common-dir>/gated-pipeline/plan-lease/<slug>/`), so the main checkout and
 the feature worktree see one lease, and neither is ever committed. Revision
-numbers are never reused, even if a revision's snapshot is deleted.
+numbers are never reused, even if a revision's snapshot is deleted: the last
+number used is kept beside the lease, so no two checkouts can make the same one.
+At approval, `/plan-issue` moves the feature dir into the feature worktree and
+commits it there, so after approval there is one copy.
 
 ## Finding a scenario's spec
 

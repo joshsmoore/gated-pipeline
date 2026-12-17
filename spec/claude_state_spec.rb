@@ -63,37 +63,6 @@ RSpec.describe ClaudeState do
     end
   end
 
-  describe ".run from a feature worktree" do
-    let(:main) { Dir.mktmpdir }
-    let(:wt) { Dir.mktmpdir }
-    let(:slug) { "099-example" }
-
-    def state(dir, gate)
-      JSON.parse(File.read(File.join(dir, "specs", slug, "status", "state", "#{gate}.json")))
-    end
-
-    before do
-      FileUtils.mkdir_p(File.join(main, "specs", slug, "status", "state"))
-      File.write(File.join(main, "specs", slug, "status", "state", "plan.json"), JSON.generate("lane" => "SKELETON"))
-      File.write(File.join(main, "specs", slug, "status", "state", "skeleton.json"), JSON.generate("x" => 1))
-      FileUtils.mkdir_p(File.join(wt, "specs", slug))
-      ENV["CLAUDE_PROJECT_DIR"] = main
-    end
-
-    after { ENV.delete("CLAUDE_PROJECT_DIR") }
-
-    it "keeps the plan gate whole in both checkouts" do
-      Dir.chdir(wt) do
-        expect { described_class.run(["--slug", slug, "--gate", "plan", "--set", "approval.plan_revision=2"]) }
-          .to output.to_stderr
-      end
-      [wt, main].each do |dir|
-        expect(state(dir, "plan")).to include("lane" => "SKELETON", "approval" => { "plan_revision" => 2 })
-      end
-      expect(state(wt, "skeleton")).to eq("x" => 1)
-    end
-  end
-
   describe ".run" do
     subject(:exit_code) { described_class.run(argv) }
 

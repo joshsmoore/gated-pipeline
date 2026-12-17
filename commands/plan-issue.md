@@ -27,9 +27,9 @@ this session is told that a comment was sent to Claude on the plan artifact.
 **Re-entry after approval.** If approval is recorded and either `revise` was
 passed or the human, `/build-feature` or `/implement-phase` says the approved plan
 needs to change (a scenario can't be met as written, a class has to move), do not
-re-fetch, re-route or re-plan from scratch, and don't touch the feature branch or
-worktree. Run the change as a new round in the feature dir, from the feature
-worktree. If a revision newer than the approved one already exists (rendered
+re-fetch, re-route or re-plan from scratch, and don't recreate the feature branch
+or worktree. Run the change as a new round in the feature dir, from the feature
+worktree, which holds the only copy since §7 moved it there. If a revision newer than the approved one already exists (rendered
 but never approved), go straight to step 5 for it.
 1. Claim the plan lease (§5b).
 2. Edit only the sources the change needs, and log the reason in the run-log.
@@ -40,8 +40,9 @@ but never approved), go straight to step 5 for it.
 5. Return to §6 for approval of the new revision. The earlier approval no longer
    covers what gets built: `claude-status` warns until the new one is recorded.
 6. On approval, record `approval.plan_revision` again as §7 does, rewrite the
-   issue's acceptance block, and stop. Skip §7's branch and worktree setup: they
-   already exist.
+   issue's acceptance block, commit the feature dir on the feature branch
+   ("Plan for #<issue>: approved rev <N>") and push, give the lease back, and
+   stop. Skip §7's branch, worktree and move steps: they are already done.
 
 ## Tooling
 - **Issue + PR reads/writes:** `gh` (`gh issue view --comments`, `gh api`); a
@@ -443,10 +444,18 @@ When the human approves:
   new branch, so any subsequent `git worktree add` would fail with "fatal: branch
   already checked out". The `-b` form creates the branch directly in the worktree;
   the main checkout stays on `<default>`. If the worktree already exists (a re-run),
-  skip `git worktree add` and just `cd` into it. **From here on, ALL feature work
-  happens in this worktree** — the planning artifacts under `specs/<NNN>-<slug>/` are
-  present here too (same branch), and `/implement-phase` cuts each phase branch from
-  this checkout. This branch is the integration target; **nothing merges to
+  skip `git worktree add` and just `cd` into it.
+- **Move the plan into the worktree, so it lives in one place.** The worktree was
+  cut from `<default>`, which doesn't have `specs/<NNN>-<slug>/`: planning wrote it
+  in the main checkout. Before giving the lease back, move the whole dir
+  (`status/` and `plan-review/` included) from the main checkout into the
+  worktree: `mv <main checkout>/specs/<NNN>-<slug> specs/` when the worktree has
+  none, and never merge two copies. Then commit it on the feature branch
+  (`git add specs/<NNN>-<slug> && git commit -m "Plan for #<issue>: approved rev <N>"`;
+  `status/` stays out, it is gitignored) and push. After this the main checkout
+  has no copy, so every later revision, comment round and gate state is read and
+  written in the worktree. **From here on, ALL feature work happens in this
+  worktree**, and `/implement-phase` cuts each phase branch from this checkout. This branch is the integration target; **nothing merges to
   the default branch until the whole feature is done** (keeps half-baked work
   out of the auto-deploy path).
 - Record the integration branch name **and the worktree path** in the run-log.
