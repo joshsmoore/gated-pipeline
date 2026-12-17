@@ -147,8 +147,10 @@ a render must pass `--lease <token>`, and another session's claim is refused
 unless the human says to take over (`--force`). A lease lapses after two hours, and
 `--release <token>` gives it back at every approval stop, so a new session can
 claim it to process comments. Rendering also takes an exclusive
-lock on `plan-review/.lock`. Revision numbers are never reused, even if a
-revision's snapshot is deleted. Keep `lease.json` and `.lock` out of commits.
+lock. The lease and the lock live in the repository's shared git dir
+(`<git-common-dir>/gated-pipeline/plan-lease/<slug>/`), so the main checkout and
+the feature worktree see one lease, and neither is ever committed. Revision
+numbers are never reused, even if a revision's snapshot is deleted.
 
 ## Finding a scenario's spec
 

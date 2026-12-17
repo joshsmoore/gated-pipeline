@@ -430,7 +430,9 @@ When the human approves:
   `<!-- gated-pipeline:acceptance:end -->` in the issue body with a
   `## Acceptance (approved plan rev <N>)` heading, the plan artifact link if there
   is one, and the full `acceptance.feature`
-  in a ```` ```gherkin ```` fence (`gh issue view --json body`, edit, then
+  in a fenced `gherkin` block whose fence is one backtick longer than the longest
+  run of backticks in the file (at least three), so a ```` ``` ```` doc string
+  inside it can't close it early (`gh issue view --json body`, edit, then
   `gh issue edit <n> --body-file`). Leave the rest of the body as it was.
 - **Create the feature integration branch and its dedicated worktree** in one step
   via Bash, where `<default>` is the profile's **Branching → Default branch** and

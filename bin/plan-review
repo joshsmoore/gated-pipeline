@@ -306,8 +306,9 @@ module PlanReview
     root = project_root(opts[:slug], opts[:root])
     dir = File.join(root, "specs", opts[:slug])
     review_dir = File.join(dir, "plan-review")
-    return locked(review_dir, wait: true) { claim(review_dir, opts[:claim], opts[:force]) } if opts[:claim]
-    return locked(review_dir, wait: true) { release(review_dir, opts[:release]) } if opts[:release]
+    shared = shared_dir(root, opts[:slug], review_dir)
+    return locked(shared, wait: true) { claim(shared, opts[:claim], opts[:force]) } if opts[:claim]
+    return locked(shared, wait: true) { release(shared, opts[:release]) } if opts[:release]
 
     feature = File.join(dir, "acceptance.feature")
     abort_usage("#{feature} not found") unless File.file?(feature)
@@ -337,8 +338,8 @@ module PlanReview
     end
     # The lease is checked under the lock, so a claim can't land between the
     # check and the render.
-    locked(review_dir, wait: false) do
-      holder = lease_holder(review_dir)
+    locked(shared, wait: false) do
+      holder = lease_holder(shared)
       if holder && holder["token"] != opts[:lease]
         warn "plan-review: the plan lease is held by another session (since #{holder['at']}, " \
              "until #{holder['expires']}); pass --lease <token> if it is yours, or ask the human"
@@ -375,6 +376,18 @@ module PlanReview
   end
 
   # ---- the lease ------------------------------------------------------------
+
+  # Where a feature's lease and lock live: inside the repository's shared git
+  # dir (git rev-parse --git-common-dir), which the main checkout and every
+  # worktree see as one place. A lease in each checkout's own plan-review/ let
+  # a session in the main checkout and one in the worktree both hold "the"
+  # lease. Outside git, plan-review/ is used.
+  def shared_dir(root, slug, fallback)
+    out, status = Open3.capture2("git", "-C", root, "rev-parse", "--git-common-dir", err: File::NULL)
+    return fallback unless status.success?
+
+    File.join(File.expand_path(utf8(out).strip, root), "gated-pipeline", "plan-lease", slug)
+  end
 
   def lease_path(review_dir)
     File.join(review_dir, "lease.json")
@@ -429,18 +442,22 @@ module PlanReview
   # root even when root is below the git top level (a monorepo app).
   def new_ids_by_file(root, base, dirs)
     merge_base = git!(root, "merge-base", base, "HEAD").strip
+    top = git!(root, "rev-parse", "--show-toplevel").strip
+    prefix = git!(root, "rev-parse", "--show-prefix").strip # root's path below top, "" or "web/"
+    # The diff runs from the top level with no --relative, so a rename from
+    # outside root into it is still a rename. Paths are then made relative to
+    # root; old ones keep their top-level path, which is how git show reads them.
     pairs = {}
-    git!(root, "diff", "--no-ext-diff", "--name-status", "--relative", "--find-renames",
-         "--diff-filter=AMR", merge_base).each_line do |line|
+    git!(top, "diff", "--no-ext-diff", "--name-status", "--find-renames", "--diff-filter=AMR", merge_base).each_line do |line|
       status, *paths = line.chomp.split("\t")
-      next if paths.empty?
+      next if paths.empty? || !paths.last.start_with?(prefix)
 
-      pairs[paths.last] = status.start_with?("R") ? paths.first : (status == "A" ? nil : paths.first)
+      pairs[paths.last.delete_prefix(prefix)] = status.start_with?("A") ? nil : paths.first
     end
     git!(root, "ls-files", "--others", "--exclude-standard").split("\n").each { |f| pairs[f] = nil }
-    pairs.select! { |new, _| dirs.any? { |d| new.start_with?("#{d}/") } && File.file?(File.join(root, new)) }
+    pairs.select! { |new, _| in_dirs?(new, dirs) && File.file?(File.join(root, new)) }
     pairs.each_with_object({}) do |(new, old), out|
-      before = old ? count_ids(git!(root, "show", "#{merge_base}:./#{old}")) : Hash.new(0)
+      before = old ? count_ids(git!(top, "show", "#{merge_base}:#{old}")) : Hash.new(0)
       now = count_ids(read_text(File.join(root, new)))
       gained = now.select { |id, n| n > before[id] }.keys
       out[new] = gained
@@ -461,8 +478,12 @@ module PlanReview
       full = File.expand_path(d, top)
       raise "--spec-dirs #{d} is not inside #{top}" unless full == top || full.start_with?("#{top}/")
 
-      full.delete_prefix("#{top}/").chomp("/")
+      full == top ? "" : full.delete_prefix("#{top}/").chomp("/")
     end
+  end
+
+  def in_dirs?(path, dirs)
+    dirs.any? { |d| d.empty? || path.start_with?("#{d}/") }
   end
 
   def git!(root, *args)
@@ -623,8 +644,10 @@ module PlanReview
           .replace(/(&quot;.*?&quot;)/g, '<span class="s">$1</span>');
       }).join("\n");
 
-      const diffHtml = text => '<pre class="diff">' + text.split("\n").filter((l, i, a) => i < a.length - 1 || l).map(l => {
-        const c = /^(@@|---|\+\+\+)/.test(l) ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "d" : "";
+      // Only the first two lines are ---/+++ file headers: a removed "---" rule or
+      // an added "++" line further down is content and keeps its colour.
+      const diffHtml = text => '<pre class="diff">' + text.split("\n").filter((l, i, a) => i < a.length - 1 || l).map((l, i) => {
+        const c = (i < 2 && /^(---|\+\+\+) /.test(l)) || l.startsWith("@@") ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "d" : "";
         return '<div class="' + c + '">' + (esc(l) || " ") + "</div>";
       }).join("") + "</pre>";
 

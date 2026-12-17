@@ -467,6 +467,43 @@ RSpec.describe PlanReview do
         end
       end
 
+      it "follows a move into a monorepo app from outside it" do
+        app = File.join(root, "web")
+        FileUtils.mkdir_p(File.join(app, "specs", "099-x"))
+        FileUtils.cp(File.join(dir, "acceptance.feature"), File.join(app, "specs", "099-x"))
+        FileUtils.mkdir_p(File.join(root, "old"))
+        File.write(File.join(root, "old", "x_spec.rb"), "it \"AC-1: an older export\" do end\nx = 1\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "app")
+        base_sha = `git -C "#{root}" rev-parse HEAD`.strip
+        FileUtils.mkdir_p(File.join(app, "spec", "system"))
+        git("mv", "old/x_spec.rb", "web/spec/system/x_spec.rb")
+        git("commit", "-q", "-m", "move")
+        out = StringIO.new
+        $stdout = out
+        described_class.run(["--slug", "099-x", "--find-specs", "--base", base_sha, "--spec-dirs", "spec/system", "--root", app])
+        $stdout = STDOUT
+        expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
+      end
+
+      it "takes the project root itself as a spec dir" do
+        FileUtils.mkdir_p(File.join(root, "tests"))
+        File.write(File.join(root, "tests", "export.spec.ts"), "test(\"AC-1: exports\", () => {})\n")
+        out = StringIO.new
+        $stdout = out
+        described_class.run(["--slug", "099-x", "--find-specs", "--base", "main", "--spec-dirs", "."])
+        $stdout = STDOUT
+        expect(JSON.parse(out.string)["scenarios"].first["files"]).to eq(["tests/export.spec.ts"])
+      end
+
+      it "shares one lease between a checkout and its worktrees" do
+        wt = File.join(Dir.mktmpdir, "wt")
+        git("worktree", "add", "-q", "--detach", wt)
+        expect { described_class.run(["--slug", "099-x", "--claim", "main-session"]) }.to output.to_stdout
+        expect { expect(described_class.run(["--slug", "099-x", "--claim", "wt-session", "--root", wt])).to eq(1) }
+          .to output(/held by another session/).to_stderr
+      end
+
       it "matches the id exactly" do
         File.write(File.join(root, "spec", "system", "x_spec.rb"), 'it "MAC-1, AC-12 and AC-2a" do end')
         expect(found["missing"]).to eq(%w[AC-1 AC-2])

@@ -729,8 +729,16 @@ module ClaudeStatus
     argv.delete("--github")
     slug_arg = argv.find { |a| !a.start_with?("-") }
 
+    # The checkout that holds the feature, resolved as bin/plan-review and
+    # bin/claude-state do: the current directory (the feature worktree) when it
+    # has the feature, else the project dir. Reading the main checkout from a
+    # worktree missed revisions rendered there after approval.
     root = proj_root
-    slug = detect_slug(root, slug_arg)
+    cwd = Dir.pwd
+    slug = slug_arg && !slug_arg.empty? ? slug_arg : nil
+    slug ||= detect_slug(cwd, nil) if cwd != root && Dir.exist?(File.join(cwd, "specs"))
+    slug ||= detect_slug(root, nil)
+    root = cwd if slug && Dir.exist?(File.join(cwd, "specs", slug))
     if slug.nil? || !Dir.exist?(File.join(root, "specs", slug))
       warn "claude-status: no feature detected (looked for a feature/* branch or specs/* dir)."
       return 0

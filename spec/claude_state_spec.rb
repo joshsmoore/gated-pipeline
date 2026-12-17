@@ -45,6 +45,24 @@ RSpec.describe ClaudeState do
     end
   end
 
+  describe ".root_for" do
+    it "prefers the current directory when it holds the feature (the feature worktree)" do
+      wt = Dir.mktmpdir
+      FileUtils.mkdir_p(File.join(wt, "specs", "099-example"))
+      ENV["CLAUDE_PROJECT_DIR"] = Dir.mktmpdir
+      Dir.chdir(wt) { expect(File.realpath(described_class.root_for("099-example"))).to eq(File.realpath(wt)) }
+    ensure
+      ENV.delete("CLAUDE_PROJECT_DIR")
+    end
+
+    it "falls back to the project dir" do
+      ENV["CLAUDE_PROJECT_DIR"] = "/somewhere"
+      Dir.chdir(Dir.mktmpdir) { expect(described_class.root_for("099-example")).to eq("/somewhere") }
+    ensure
+      ENV.delete("CLAUDE_PROJECT_DIR")
+    end
+  end
+
   describe ".run" do
     subject(:exit_code) { described_class.run(argv) }
 
