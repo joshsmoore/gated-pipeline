@@ -161,30 +161,29 @@ commits it there, so after approval there is one copy.
 
 ## Finding a scenario's spec
 
-Ids restart at `AC-1` in every feature, so a project-wide grep would find older
-features' specs. Use:
+Ids restart at `AC-1` in every feature, so a spec names its scenario by
+reference: the feature's number (the digits its slug starts with, or the whole
+slug if it has none) and the id, as in `it "042/AC-3: retries the export"` or a
+`@042/AC-3` tag. The reference is unique across features, so no branch history
+is needed to tell this feature's specs from older ones. Use:
 
 ```bash
-plan-review --slug <slug> --find-specs --base origin/<default> --spec-dirs spec/system,spec/requests
+plan-review --slug <slug> --find-specs --spec-dirs spec/system,spec/requests
 ```
 
-A spec file is credited with an id when its count of that id went up since the
-merge base with `--base` (committed or not; a moved file is compared with its old
-self) and at least one added line holding it is not a copy of a line removed from
-the spec dirs. So an older feature's `AC-1` example, reworded in place, moved, or
-cut into a new file, doesn't count, while a new example does even if the branch
-deleted an old one. Changes outside the spec dirs don't matter, and feature dirs
-under `specs/` are never treated as specs. It matches the id
-exactly (`AC-1` is not `MAC-1`, `AC-12` or `AC-1a`), works when the project sits
-below the git top level, fails loudly on a git error, and prints each scenario's
-files and the ids with none (`missing`).
+It searches every file under the spec dirs (tracked or not, minus ignored files;
+`specs/<feature>/` planning dirs never count) and prints, per scenario, its
+`ref` and the files that carry it, plus the ids with none (`missing`). A bare
+`AC-3` doesn't count. `--base` is accepted and ignored.
 
 ## Which project it works in
 
-`--root <dir>` if given. Otherwise the current directory when it holds
-`specs/<slug>` (the commands `cd` into the feature worktree, while
-`CLAUDE_PROJECT_DIR` still names the main checkout), then `CLAUDE_PROJECT_DIR`
-when set and not empty, then the current directory. `--spec-dirs` may be written
+`--root <dir>` if given. Otherwise (`lib/feature_root.rb`, shared with
+`claude-state` and `claude-status`): the current directory or its nearest parent
+holding `specs/<slug>`; then `CLAUDE_PROJECT_DIR` if it holds it; then any
+worktree of the repository holding it (after approval the feature dir lives only
+in the feature worktree, while `CLAUDE_PROJECT_DIR` names the main checkout);
+then `CLAUDE_PROJECT_DIR`, then the current directory. `--spec-dirs` may be written
 relative (`spec/system`, `./spec/system/`) or absolute, but must be inside it.
 
 Other uses:

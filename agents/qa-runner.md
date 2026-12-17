@@ -82,14 +82,15 @@ step: its scenarios are checked live (step 5) and for coverage (step 6), as
 before.
 
 Every scenario must be proved by an automated full-stack spec. For each `@AC-<n>`:
-- Find its spec with the tool, not a grep: ids restart at AC-1 in every feature,
-  so only spec files this feature changed can prove its scenarios.
+- Find its spec with the tool. Ids restart at AC-1 in every feature, so specs
+  name a scenario by its reference, the feature number and the id (`042/AC-3`).
   ```bash
   ${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --find-specs \
-    --base origin/<default> --spec-dirs <end-to-end dir>,<request dir>
+    --spec-dirs <end-to-end dir>,<request dir>
   ```
-  It lists, per scenario, the changed spec files that carry its exact id, and
-  the ids with none (`missing`). A browser scenario whose only file is in the
+  It lists, per scenario, its `ref` and the spec files that carry it, and the
+  ids with none (`missing`). A spec that carries only the bare `AC-3` is not
+  found: report it as missing and say why. A browser scenario whose only file is in the
   Request / integration directory counts as missing.
 - Run all the found files with the profile's **Specs → Run acceptance specs**
   command (`{files}` filled in). Record, per scenario: the spec file and example,

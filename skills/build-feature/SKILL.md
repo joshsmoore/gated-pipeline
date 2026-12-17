@@ -96,7 +96,8 @@ its specs (implementation and specs never in separate commits).
 **Acceptance specs.** Each scenario's full-stack spec lands in the commit that
 makes it pass: a browser spec in the profile's **Specs → End-to-end / system
 specs** directory, or for `@non-ui` a request/integration spec. Its title or tag
-carries the scenario id (`AC-3`), and its steps follow the scenario's
+carries the scenario's reference, the feature number and the id (`042/AC-3` for
+feature 042-export-pdf; `--find-specs` prints each `ref`), and its steps follow the scenario's
 Given/When/Then with the scenario's literal values. Don't weaken a `Then` to make a
 spec pass: if a scenario can't be met as written, STOP and send the plan back
 through `/plan-issue <issue#> revise` for a new revision.
@@ -126,8 +127,8 @@ which the metrics can't see:
 Decide every finding: fix it, or keep the code with a reason. Count them for §5.
 
 **Acceptance gate.** Find each scenario's spec with `${CLAUDE_PLUGIN_ROOT}/bin/plan-review
---slug <NNN>-<slug> --find-specs --base origin/<default> --spec-dirs <the profile's
-spec directories>`. It searches only spec files this branch changed, because ids
+--slug <NNN>-<slug> --find-specs --spec-dirs <the profile's spec directories>`. It
+searches for each scenario's reference (`042/AC-3`), not the bare id, because ids
 restart at AC-1 in every feature. Run them with the profile's **Specs → Run
 acceptance specs** command. Every scenario needs one passing spec.
 

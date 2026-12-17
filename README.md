@@ -67,7 +67,7 @@ Plugin commands are namespaced, so `/plan-issue` is invoked as
 - **One acceptance contract, from plan to ship.** The use cases are Gherkin
   scenarios with ids (`AC-3`). The human approves them on the plan page, they're
   copied into the issue, each task and commit names the ones it serves, each one
-  gets a full-stack spec carrying its id, QA blocks on any without a passing spec,
+  gets a full-stack spec carrying its reference (`042/AC-3`), QA blocks on any without a passing spec,
   and the ship PR lists them with their results.
 - **Review changes, not rereads.** Every round of plan review is a numbered
   revision with a diff against the one before, and approval names the revision

@@ -359,190 +359,81 @@ RSpec.describe PlanReview do
         system("git", "-C", root, *args, out: File::NULL, err: File::NULL) || raise("git #{args.join(' ')} failed")
       end
 
-      def found
+      def found(*dirs)
         out = StringIO.new
         $stdout = out
-        described_class.run(["--slug", "099-x", "--find-specs", "--base", "main", "--spec-dirs", "spec/system"])
+        described_class.run(["--slug", "099-x", "--find-specs", "--spec-dirs", (dirs.empty? ? ["spec/system"] : dirs).join(",")])
         JSON.parse(out.string)
       ensure
         $stdout = STDOUT
+      end
+
+      def write(path, text)
+        FileUtils.mkdir_p(File.dirname(File.join(root, path)))
+        File.write(File.join(root, path), text)
       end
 
       before do
         git("init", "-q", "-b", "main")
         git("config", "user.email", "t@example.com")
         git("config", "user.name", "t")
-        FileUtils.mkdir_p(File.join(root, "spec", "system"))
-        File.write(File.join(root, "spec", "system", "old_spec.rb"), "it \"AC-1: an older feature\" do end\n")
+        write("spec/system/old_spec.rb", "it \"AC-1: an older feature\" do end\nit \"012/AC-1: feature 012\" do end\n")
         git("add", "-A")
         git("commit", "-q", "-m", "base")
-        git("checkout", "-q", "-b", "feature")
       end
 
-      it "does not count an older feature's spec with the same id" do
+      it "finds a scenario only by this feature's reference, never a bare or other feature's id" do
         expect(found["missing"]).to eq(%w[AC-1 AC-2])
+        expect(found["scenarios"].map { |r| r["ref"] }).to eq(%w[099/AC-1 099/AC-2])
       end
 
-      it "finds this feature's specs, committed or not" do
-        File.write(File.join(root, "spec", "system", "export_spec.rb"), 'it "AC-1: exports" do end')
+      it "finds specs committed or not, in any file" do
+        write("spec/system/old_spec.rb", "it \"AC-1: an older feature\" do end\nit \"099/AC-1: exports\" do end\n")
         git("add", "-A")
         git("commit", "-q", "-m", "spec")
-        File.write(File.join(root, "spec", "system", "retry_spec.rb"), 'it "AC-2: retries" do end')
+        write("spec/system/retry_spec.rb", "@099/AC-2\nScenario: retries\n")
         expect(found["scenarios"].map { |r| [r["id"], r["files"]] })
-          .to eq([["AC-1", ["spec/system/export_spec.rb"]], ["AC-2", ["spec/system/retry_spec.rb"]]])
+          .to eq([["AC-1", ["spec/system/old_spec.rb"]], ["AC-2", ["spec/system/retry_spec.rb"]]])
       end
 
-      it "does not count an older feature's example in a file this branch extended" do
-        File.open(File.join(root, "spec", "system", "old_spec.rb"), "a") { |f| f.write("\nit \"AC-2: retries\" do end\n") }
-        expect(found["missing"]).to eq(%w[AC-1])
-      end
-
-      it "works when the project is below the git top level" do
-        app = File.join(root, "web")
-        FileUtils.mkdir_p(File.join(app, "specs", "099-x"))
-        FileUtils.cp(File.join(dir, "acceptance.feature"), File.join(app, "specs", "099-x"))
-        FileUtils.mkdir_p(File.join(app, "spec", "system"))
-        File.write(File.join(app, "spec", "system", "export_spec.rb"), 'it "AC-1: exports" do end')
-        git("add", "-A")
-        git("commit", "-q", "-m", "app spec")
-        ENV["CLAUDE_PROJECT_DIR"] = app
-        expect(found["missing"]).to eq(%w[AC-2])
-      end
-
-      it "fails loudly when git cannot diff against the base" do
-        expect { expect(described_class.run(["--slug", "099-x", "--find-specs", "--base", "nope", "--spec-dirs", "spec/system"])).to eq(2) }
-          .to output(/git merge-base failed/).to_stderr
-      end
-
-      it "reads the diff whatever the user's git config says" do
-        git("config", "diff.external", "false")
-        git("config", "diff.mnemonicPrefix", "true")
-        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: exports\" do end\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "spec")
-        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
-      end
-
-      it "keeps a non-ASCII spec path as written" do
-        File.write(File.join(root, "spec", "system", "café_spec.rb"), "it \"AC-1: exports\" do end\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "spec")
-        expect(found["scenarios"].first["files"]).to eq(["spec/system/café_spec.rb"])
-      end
-
-      it "treats an added line starting with ++ as content" do
-        File.write(File.join(root, "spec", "system", "export_spec.rb"), "x = 1\n++ y\nit \"AC-1: exports\" do end\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "spec")
-        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
-      end
-
-      it "does not count a spec moved in from outside the spec dirs" do
-        FileUtils.mkdir_p(File.join(root, "spec", "features"))
-        File.write(File.join(root, "spec", "features", "older_spec.rb"), "it \"AC-1: an older export\" do end\nx = 1\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "older")
-        git("config", "diff.renames", "false")
-        base_sha = `git -C "#{root}" rev-parse HEAD`.strip
-        git("mv", "spec/features/older_spec.rb", "spec/system/older_spec.rb")
-        git("commit", "-q", "-m", "move")
-        out = StringIO.new
-        $stdout = out
-        described_class.run(["--slug", "099-x", "--find-specs", "--base", base_sha, "--spec-dirs", "spec/system"])
-        $stdout = STDOUT
-        expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
-      end
-
-      it "does not count an older example cut into a new, uncommitted file" do
-        File.write(File.join(root, "spec", "system", "old_spec.rb"), "x = 1\n")
-        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: an older feature\" do end\n")
+      it "matches the reference exactly" do
+        write("spec/system/x_spec.rb", "it \"099/AC-12: a\" do end\nit \"1099/AC-1: b\" do end\nit \"099/AC-1a: c\" do end\n")
         expect(found["missing"]).to eq(%w[AC-1 AC-2])
       end
 
-      it "still counts a new example next to an older one with the same id" do
-        File.write(File.join(root, "spec", "system", "old_spec.rb"),
-                   "it \"AC-1: an older feature\" do end\nit \"AC-1: exports\" do end\n")
-        expect(found["scenarios"].first["files"]).to eq(["spec/system/old_spec.rb"])
+      it "skips ignored files and planning dirs" do
+        write(".gitignore", "spec/system/tmp/\n")
+        write("spec/system/tmp/x_spec.rb", "099/AC-1\n")
+        File.write(File.join(dir, "design.md"), "099/AC-1 and 099/AC-2\n")
+        expect(found("spec/system", ".")["missing"]).to eq(%w[AC-1 AC-2])
       end
 
-      it "counts a new example even when the branch deletes an older one with the same id" do
-        FileUtils.rm(File.join(root, "spec", "system", "old_spec.rb"))
-        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: exports\" do end\n")
-        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
-      end
-
-      it "ignores changes outside the spec dirs" do
-        File.write(File.join(root, "notes.md"), "AC-1 is old\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "notes")
-        git("mv", "notes.md", "notes2.md")
-        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: exports\" do end\n")
-        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
-      end
-
-      it "never counts the feature's own planning files as specs" do
-        File.write(File.join(dir, "design.md"), "AC-1 and AC-2 are covered by this design\n")
-        FileUtils.mkdir_p(File.join(dir, "plan-review", "rev-1", "src"))
-        File.write(File.join(dir, "plan-review", "rev-1", "src", "acceptance.feature"), "@AC-1\n@AC-2\n")
-        out = StringIO.new
-        $stdout = out
-        described_class.run(["--slug", "099-x", "--find-specs", "--base", "main", "--spec-dirs", "."])
-        $stdout = STDOUT
-        expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
-      end
-
-      it "does not count an older example copied with a spec used as a template" do
-        FileUtils.cp(File.join(root, "spec", "system", "old_spec.rb"), File.join(root, "spec", "system", "new_spec.rb"))
-        File.open(File.join(root, "spec", "system", "new_spec.rb"), "a") { |f| f.write("it \"AC-2: retries\" do end\n") }
-        expect(found["scenarios"].map { |r| [r["id"], r["files"]] })
-          .to eq([["AC-1", []], ["AC-2", ["spec/system/new_spec.rb"]]])
-      end
-
-      it "does not count an older example this branch only reworded" do
-        File.write(File.join(root, "spec", "system", "old_spec.rb"), "it \"AC-1: an older feature, reworded\" do end\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "reword")
-        expect(found["missing"]).to eq(%w[AC-1 AC-2])
-      end
-
-      it "takes spec dirs written with ./ or as absolute paths" do
-        File.write(File.join(root, "spec", "system", "export_spec.rb"), "it \"AC-1: exports\" do end\n")
-        [["./spec/system/"], [File.join(root, "spec", "system")]].each do |(d)|
-          out = StringIO.new
-          $stdout = out
-          described_class.run(["--slug", "099-x", "--find-specs", "--base", "main", "--spec-dirs", d])
-          $stdout = STDOUT
-          expect(JSON.parse(out.string)["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
+      it "takes spec dirs written with ./, as absolute paths, or as the root itself" do
+        write("tests/export.spec.ts", "test(\"099/AC-1: exports\", () => {})\n")
+        ["./tests/", File.join(root, "tests"), "."].each do |d|
+          expect(found(d)["scenarios"].first["files"]).to eq(["tests/export.spec.ts"])
         end
       end
 
-      it "follows a move into a monorepo app from outside it" do
-        app = File.join(root, "web")
-        FileUtils.mkdir_p(File.join(app, "specs", "099-x"))
-        FileUtils.cp(File.join(dir, "acceptance.feature"), File.join(app, "specs", "099-x"))
-        FileUtils.mkdir_p(File.join(root, "old"))
-        File.write(File.join(root, "old", "x_spec.rb"), "it \"AC-1: an older export\" do end\nx = 1\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "app")
-        base_sha = `git -C "#{root}" rev-parse HEAD`.strip
-        FileUtils.mkdir_p(File.join(app, "spec", "system"))
-        git("mv", "old/x_spec.rb", "web/spec/system/x_spec.rb")
-        git("commit", "-q", "-m", "move")
-        out = StringIO.new
-        $stdout = out
-        described_class.run(["--slug", "099-x", "--find-specs", "--base", base_sha, "--spec-dirs", "spec/system", "--root", app])
-        $stdout = STDOUT
-        expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
+      it "keeps a non-ASCII spec path as written" do
+        write("spec/system/café_spec.rb", "it \"099/AC-1: exports\" do end\n")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/café_spec.rb"])
       end
 
-      it "takes the project root itself as a spec dir" do
-        FileUtils.mkdir_p(File.join(root, "tests"))
-        File.write(File.join(root, "tests", "export.spec.ts"), "test(\"AC-1: exports\", () => {})\n")
+      it "works outside git" do
+        FileUtils.rm_rf(File.join(root, ".git"))
+        write("spec/system/export_spec.rb", "it \"099/AC-1: exports\" do end\n")
+        expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
+      end
+
+      it "uses the whole slug as the key when it has no number" do
+        FileUtils.mv(dir, File.join(root, "specs", "export"))
+        write("spec/system/export_spec.rb", "it \"export/AC-1: exports\" do end\n")
         out = StringIO.new
         $stdout = out
-        described_class.run(["--slug", "099-x", "--find-specs", "--base", "main", "--spec-dirs", "."])
+        described_class.run(["--slug", "export", "--find-specs", "--spec-dirs", "spec/system"])
         $stdout = STDOUT
-        expect(JSON.parse(out.string)["scenarios"].first["files"]).to eq(["tests/export.spec.ts"])
+        expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-2])
       end
 
       it "shares one lease between a checkout and its worktrees" do
@@ -551,11 +442,6 @@ RSpec.describe PlanReview do
         expect { described_class.run(["--slug", "099-x", "--claim", "main-session"]) }.to output.to_stdout
         expect { expect(described_class.run(["--slug", "099-x", "--claim", "wt-session", "--root", wt])).to eq(1) }
           .to output(/held by another session/).to_stderr
-      end
-
-      it "matches the id exactly" do
-        File.write(File.join(root, "spec", "system", "x_spec.rb"), 'it "MAC-1, AC-12 and AC-2a" do end')
-        expect(found["missing"]).to eq(%w[AC-1 AC-2])
       end
     end
 

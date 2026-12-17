@@ -70,7 +70,8 @@ explains every entry.
 - Request / integration specs: `spec/requests/`
 - Run acceptance specs: `docker compose exec -T web bundle exec rspec {files}`
   (system specs drive Playwright through Capybara; each example's
-  description starts with its scenario id, e.g. `it "AC-3: retries the export"`)
+  description starts with its scenario reference, feature number and id, e.g.
+  `it "042/AC-3: retries the export"`)
 - Known flakes (not regressions, don't block on them): two client-side-render
   examples in `spec/system/live_preview_spec.rb` fail on a freshly created local
   stack; CI is green.

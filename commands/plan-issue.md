@@ -15,6 +15,13 @@ the user to copy the plugin's `templates/pipeline.md` there.
 `$ARGUMENTS` (required): a GitHub issue number or URL, optionally followed by
 `comments` or `revise`.
 
+**Finding the feature dir.** Before approval it is `specs/<NNN>-<slug>/` in this
+checkout. After approval it lives only in the feature worktree
+(`<worktrees>/<NNN>-<slug>/specs/<NNN>-<slug>/`; `git worktree list` shows it), so
+a session started in the main checkout `cd`s there before anything else. Look
+in both before deciding the issue has no plan: never start a second
+`specs/<NNN>-<slug>/` in the main checkout.
+
 **Re-entry while halted.** If the feature dir for this issue already exists with
 `plan-review/artifact.json`, and either no approval is recorded or the latest
 revision in `plan-review/revisions.json` is newer than `approval.plan_revision`

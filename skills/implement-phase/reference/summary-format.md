@@ -40,7 +40,7 @@ no task and no row is exactly where bugs hide.
 List each as a concrete, human-runnable check (what to do → what to observe), tagged:
 
 - ✅ **verified** — covered by an automated test; name the spec. For an `@AC-<n>`
-  row that means its full-stack spec, carrying the id, ran green in this phase. Only use this tag if
+  row that means its full-stack spec, carrying its reference (`<NNN>/AC-<n>`), ran green in this phase. Only use this tag if
   the spec actually asserts the behavior. A spec that exists but asserts nothing
   load-bearing is 🟡, not ✅.
 - 🟡 **manual** — needs a human in the running app/browser; give the exact steps.

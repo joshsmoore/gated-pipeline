@@ -57,7 +57,7 @@ N. The full-stack specs for AC-<n>, AC-<m>, in the commit that makes them pass, 
 - Duplication pairs touching new code (if the gate reports them): one line each in
   the PR body, extract or keep.
 - Local gates: code review, test integrity, shared-surface specs, smoke.
-- Acceptance suite green: every `@AC-<n>` has a full-stack spec carrying its id,
+- Acceptance suite green: every `@AC-<n>` has a full-stack spec carrying its reference (`<NNN>/AC-<n>`),
   and each new one fails with the feature's code reverted.
 
 ## Prod steps

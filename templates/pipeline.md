@@ -81,15 +81,16 @@ gate re-runs the specs of every feature that uses it, not only this feature's. -
 <!-- Where acceptance coverage lives. Every use case in a feature's
 acceptance.feature gets a full-stack spec: a browser spec (Playwright, or your
 framework's system specs) in the end-to-end directory, or a request/integration
-spec for a scenario tagged @non-ui. Each spec carries its scenario id (`AC-3`) in
-its title or a tag, so the pipeline finds it with grep. QA blocks on a scenario
+spec for a scenario tagged @non-ui. Each spec carries its scenario reference, the
+feature number and the id (`042/AC-3`), in its title or a tag, so the pipeline
+finds it with `plan-review --find-specs`. QA blocks on a scenario
 with no such spec. -->
 
 - End-to-end / system specs: none
 - Request / integration specs: none
 - Run acceptance specs: `none`
   <!-- `{files}` is replaced with the spec files that carry the feature's scenario
-  ids. e.g. `npx playwright test {files}` or `bundle exec rspec {files}`. Prefix
+  references. e.g. `npx playwright test {files}` or `bundle exec rspec {files}`. Prefix
   it with "Run a command inside the stack" yourself if it must run there.
   "none" = QA cannot run them and reports every scenario as unproved. -->
 - Known flakes (not regressions, don't block on them): none

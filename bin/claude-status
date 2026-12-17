@@ -27,6 +27,7 @@ require "time"
 require "cgi"
 require "fileutils"
 require "timeout"
+require_relative "../lib/feature_root"
 
 module ClaudeStatus
   module_function
@@ -36,6 +37,12 @@ module ClaudeStatus
   end
 
   # ---- feature detection -------------------------------------------------
+
+  # The feature the branch checked out at dir names, if any.
+  def branch_slug(dir)
+    branch = `git -C #{shq(dir)} rev-parse --abbrev-ref HEAD 2>/dev/null`.strip
+    branch[%r{\Afeature/(.+)\z}, 1] || branch[%r{\Aphase/(.+)-p\d+\z}, 1]
+  end
 
   def detect_slug(root, arg, fallback: true)
     return arg if arg && !arg.empty?
@@ -741,14 +748,15 @@ module ClaudeStatus
     # bin/claude-state do: the current directory (the feature worktree) when it
     # has the feature, else the project dir. Reading the main checkout from a
     # worktree missed revisions rendered there after approval.
-    root = proj_root
+    # The slug: the argument, else the one the current directory's branch names
+    # (never the newest specs/* dir there, which may be another feature), else
+    # the project dir's. Its checkout comes from lib/feature_root.rb.
     cwd = Dir.pwd
     slug = slug_arg && !slug_arg.empty? ? slug_arg : nil
-    # From the current directory, only a slug its branch names: the newest
-    # specs/* dir there may be another, older feature.
-    slug ||= detect_slug(cwd, nil, fallback: false) if cwd != root && Dir.exist?(File.join(cwd, "specs"))
-    slug ||= detect_slug(root, nil)
-    root = cwd if slug && Dir.exist?(File.join(cwd, "specs", slug))
+    cand = branch_slug(cwd)
+    slug ||= cand if cand && FeatureRoot.holds?(FeatureRoot.find(cand), cand)
+    slug ||= detect_slug(proj_root, nil)
+    root = slug ? FeatureRoot.find(slug) : proj_root
     if slug.nil? || !Dir.exist?(File.join(root, "specs", slug))
       warn "claude-status: no feature detected (looked for a feature/* branch or specs/* dir)."
       return 0

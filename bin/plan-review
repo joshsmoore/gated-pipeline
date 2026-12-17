@@ -61,6 +61,7 @@ require "optparse"
 require "time"
 require "cgi"
 require "tmpdir"
+require_relative "../lib/feature_root"
 
 module PlanReview
   # Everything a lane's planning writes and the build reads, so an approved
@@ -86,8 +87,6 @@ module PlanReview
   DISPOSITIONS = %w[applied answered declined needs-human].freeze
   COMMENT_FIELDS = %w[thread author where comment disposition response].freeze
   PRIORITY_RE = /\A@P[123]\z/
-  # An id inside a spec file: not part of a longer word or id (MAC-1, AC-12, AC-1a).
-  SPEC_ID_RE = /(?<![A-Za-z0-9_-])AC-(\d+[a-z]?)(?![0-9A-Za-z])/
   LEASE_HOURS = 2
 
   module_function
@@ -317,7 +316,7 @@ module PlanReview
       o.on("--lint") { opts[:lint] = true }
       o.on("--scenarios") { opts[:scenarios] = true }
       o.on("--find-specs") { opts[:find_specs] = true }
-      o.on("--base REF") { |v| opts[:base] = v }
+      o.on("--base REF") { |v| opts[:base] = v } # accepted for older callers; not needed
       o.on("--spec-dirs DIRS") { |v| opts[:spec_dirs] = v.split(",").map(&:strip).reject(&:empty?) }
       o.on("--claim TOKEN") { |v| opts[:claim] = v }
       o.on("--release TOKEN") { |v| opts[:release] = v }
@@ -349,8 +348,8 @@ module PlanReview
       return 0
     end
     if opts[:find_specs]
-      abort_usage("--find-specs needs --base and --spec-dirs") unless opts[:base] && opts[:spec_dirs]
-      return find_specs(root, parsed, opts[:base], opts[:spec_dirs])
+      abort_usage("--find-specs needs --spec-dirs") unless opts[:spec_dirs]
+      return find_specs(root, opts[:slug], parsed, opts[:spec_dirs])
     end
     return 0 if opts[:lint]
 
@@ -393,10 +392,8 @@ module PlanReview
   # when set and not empty; else the current directory.
   def project_root(slug, given)
     return given if given && !given.empty?
-    return Dir.pwd if File.directory?(File.join(Dir.pwd, "specs", slug))
 
-    env = ENV["CLAUDE_PROJECT_DIR"].to_s
-    env.empty? ? Dir.pwd : env
+    FeatureRoot.find(slug)
   end
 
   # ---- the lease ------------------------------------------------------------
@@ -455,68 +452,30 @@ module PlanReview
 
   # ---- finding each scenario's spec -----------------------------------------
 
-  # Which ids each spec file gained on this branch: {file => [id, ...]}.
-  #
-  # Ids restart at AC-1 in every feature, so only an example this branch wrote
-  # can prove this feature's scenarios. A file is credited with an id when the
-  # file's count of it went up since the merge base with base (committed or not;
-  # renames followed, so a moved file is compared with its old self) and at
-  # least one added line holding it is not a copy of an id line that existed at
-  # the merge base (in the spec dirs, or in a file moved in or deleted). A
-  # reworded older example keeps its file's count; one moved, copied with a
-  # template, or cut into a new file reappears as the line it was. Changes outside the spec
-  # dirs never matter, and planning files (specs/<feature>/) are never specs.
-  def new_ids_by_file(root, base, dirs)
-    merge_base = git!(root, "merge-base", base, "HEAD").strip
-    top = git!(root, "rev-parse", "--show-toplevel").strip
-    prefix = git!(root, "rev-parse", "--show-prefix").strip # root's path below top, "" or "web/"
-    # From the top level with no --relative, so a move into root from outside it
-    # is still a rename; old paths stay top-relative, which is how git reads them.
-    pairs = {}
-    deleted = []
-    git!(top, "diff", "--no-ext-diff", "--name-status", "--find-renames", "--diff-filter=AMRD", merge_base).each_line do |line|
-      status, *paths = line.chomp.split("\t")
-      next if paths.empty? || !paths.last.start_with?(prefix)
+  # A feature's key: the number its slug starts with ("042" for
+  # 042-export-pdf), else the whole slug. Specs name a scenario as
+  # "<key>/AC-<n>", because bare ids restart at AC-1 in every feature.
+  def feature_key(slug)
+    slug[/\A\d+(?=-|\z)/] || slug
+  end
 
-      path = paths.last.delete_prefix(prefix)
-      if status == "D"
-        deleted << paths.last if in_dirs?(path, dirs)
-      else
-        pairs[path] = status.start_with?("A") ? nil : paths.first
-      end
-    end
-    git!(root, "ls-files", "--others", "--exclude-standard").split("\n").each { |f| pairs[f] = nil }
+  def spec_ref_re(key)
+    /(?<![A-Za-z0-9_\/-])#{Regexp.escape(key)}\/AC-(\d+[a-z]?)(?![0-9A-Za-z])/
+  end
+
+  # Spec files under dirs, relative to root: tracked or not, minus ignored ones
+  # (git ls-files) and planning dirs. Outside git, every file under dirs.
+  def spec_files(root, dirs)
+    specs = dirs.map { |d| d.empty? ? "." : d }
+    out, status = Open3.capture2("git", "-C", root, "-c", "core.quotePath=false", "ls-files", "--cached",
+                                 "--others", "--exclude-standard", "--", *specs, err: File::NULL)
+    files = if status.success?
+              utf8(out).split("\n").uniq
+            else
+              specs.flat_map { |d| Dir.glob(d == "." ? "**/*" : "#{d}/**/*", base: root) }
+            end
     planning = planning_dirs(root)
-    pairs.select! do |new, _|
-      in_dirs?(new, dirs) && planning.none? { |d| new.start_with?(d) } && File.file?(File.join(root, new))
-    end
-
-    # Every id-bearing line that existed at the merge base in the spec dirs, or
-    # in a file moved in or deleted: an added line identical to one of them was
-    # moved or copied (a spec used as a template), not written for this feature.
-    specs = dirs.map { |d| d.empty? ? (prefix.empty? ? "." : prefix) : "#{prefix}#{d}" }
-    base_paths = git!(top, "ls-tree", "-r", "--name-only", merge_base, "--", *specs).split("\n")
-    base_texts = blobs_at(top, merge_base, (base_paths + pairs.values.compact + deleted).uniq)
-    existing = base_texts.values.flat_map { |t| id_lines(t) }.to_h { |l| [l, true] }
-
-    pairs.each_with_object({}) do |(new, old), out|
-      before = id_lines(old ? base_texts[old].to_s : "")
-      now = id_lines(read_text(File.join(root, new)))
-      kept = tally(before)
-      fresh = now.reject { |l| kept[l].positive? && (kept[l] -= 1) >= 0 }
-      grew = count_ids(now.join("\n")).select { |id, n| n > count_ids(before.join("\n"))[id] }.keys
-      written = fresh.reject { |l| existing[l] }
-      out[new] = grew.select { |id| written.any? { |l| l.scan(SPEC_ID_RE).flatten.include?(id.delete_prefix("AC-")) } }
-    end
-  end
-
-  # The lines of text that carry an id, whitespace-trimmed.
-  def id_lines(text)
-    text.each_line.map(&:strip).select { |l| SPEC_ID_RE.match?(l) }
-  end
-
-  def tally(lines)
-    lines.each_with_object(Hash.new(0)) { |l, h| h[l] += 1 }
+    files.select { |f| planning.none? { |d| f.start_with?(d) } && File.file?(File.join(root, f)) }.sort
   end
 
   # Feature dirs (specs/<feature>/, as root-relative "specs/x/"): their
@@ -525,35 +484,6 @@ module PlanReview
     Dir.glob("specs/*/", base: root).select do |d|
       %w[acceptance.feature plan-review spec.md plan.md tasks.md].any? { |f| File.exist?(File.join(root, d, f)) }
     end
-  end
-
-  # The text of each path at commit, read in one git call: {path => text}.
-  def blobs_at(top, commit, paths)
-    return {} if paths.empty?
-
-    input = paths.map { |f| "#{commit}:#{f}\n" }.join
-    out, status = Open3.capture2("git", "-C", top, "cat-file", "--batch", stdin_data: input, binmode: true)
-    raise "git cat-file failed" unless status.success?
-
-    texts = {}
-    pos = 0
-    paths.each do |f|
-      nl = out.index("\n", pos)
-      header = out[pos...nl]
-      pos = nl + 1
-      next if header.end_with?(" missing")
-
-      size = header.split(" ")[2].to_i
-      texts[f] = utf8(out.byteslice(pos, size))
-      pos += size + 1
-    end
-    texts
-  end
-
-  def count_ids(text)
-    counts = Hash.new(0)
-    text.scan(SPEC_ID_RE) { |(id)| counts["AC-#{id}"] += 1 }
-    counts
   end
 
   # Spec dirs as paths relative to root, however they were written: "spec/x",
@@ -568,26 +498,18 @@ module PlanReview
     end
   end
 
-  def in_dirs?(path, dirs)
-    dirs.any? { |d| d.empty? || path.start_with?("#{d}/") }
-  end
-
-  def git!(root, *args)
-    # core.quotePath=false: a non-ASCII path is printed as itself, not "\303\251".
-    out, err, status = Open3.capture3("git", "-C", root, "-c", "core.quotePath=false", *args)
-    raise "git #{args.first} failed: #{utf8(err).strip}" unless status.success?
-
-    utf8(out)
-  end
-
-  def find_specs(root, parsed, base, dirs)
-    gained = new_ids_by_file(root, base, normalize_dirs(root, dirs))
+  def find_specs(root, slug, parsed, dirs)
+    key = feature_key(slug)
+    re = spec_ref_re(key)
+    files = spec_files(root, normalize_dirs(root, dirs))
     found = Hash.new { |h, k| h[k] = [] }
-    gained.each { |f, ids| ids.each { |id| found[id] << f } }
-    rows = parsed["scenarios"].map do |s|
-      s.slice("id", "priority", "layer", "name").merge("files" => found[s["id"]].sort)
+    files.each do |f|
+      read_text(File.join(root, f)).scan(re).flatten.uniq.each { |id| found["AC-#{id}"] << f }
     end
-    puts JSON.pretty_generate({ "base" => base, "searched" => gained.keys.sort, "scenarios" => rows,
+    rows = parsed["scenarios"].map do |sc|
+      sc.slice("id", "priority", "layer", "name").merge("ref" => "#{key}/#{sc['id']}", "files" => found[sc["id"]])
+    end
+    puts JSON.pretty_generate({ "key" => key, "searched" => files, "scenarios" => rows,
                                 "missing" => rows.select { |r| r["files"].empty? }.map { |r| r["id"] } })
     0
   rescue RuntimeError => e
