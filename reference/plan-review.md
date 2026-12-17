@@ -104,8 +104,10 @@ link and the artifact's own version history matches the revisions. `plan-review/
 is committed with the rest of the feature dir, so the history stays with the
 feature after merge.
 
-The page loads `marked` and `mermaid` from jsdelivr, pinned to exact versions.
-Offline, it shows the sources as plain text.
+The page loads `marked`, `DOMPurify` and `mermaid` from jsdelivr, pinned to exact
+versions. Rendered Markdown goes through DOMPurify, because the sources quote issue
+text other people wrote; without it, the sources are shown as plain text.
+Offline, likewise.
 
 ## Review comments
 
@@ -137,6 +139,28 @@ created the artifact, while it is open (tested: a second local session that
 called `watch` did not receive them). The comments step still calls `watch`,
 which arms live delivery for a cloud session. Anywhere else, comments wait on
 the page until the next "process comments", which reads them all.
+
+## One session at a time
+
+`plan-review --claim <token>` takes the plan lease for a session; while it is held,
+a render must pass `--lease <token>`, and another session's claim is refused
+unless the human says to take over (`--force`). A lease lapses after two hours, and
+`--release <token>` gives it back at approval. Rendering also takes an exclusive
+lock on `plan-review/.lock`. Revision numbers are never reused, even if a
+revision's snapshot is deleted. Keep `lease.json` and `.lock` out of commits.
+
+## Finding a scenario's spec
+
+Ids restart at `AC-1` in every feature, so a project-wide grep would find older
+features' specs. Use:
+
+```bash
+plan-review --slug <slug> --find-specs --base origin/<default> --spec-dirs spec/system,spec/requests
+```
+
+It searches only spec files changed since the merge base with `--base`
+(committed or not), matches the id exactly (`AC-1` is not `MAC-1`, `AC-12` or
+`AC-1a`), and prints each scenario's files and the ids with none (`missing`).
 
 Other uses:
 - `plan-review --slug <slug> --lint`: check the Gherkin only.

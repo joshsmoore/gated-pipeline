@@ -24,6 +24,18 @@
 #               [--comments <file.json>]   the review comments this revision answers
 #   plan-review --slug <slug> --lint                            check the Gherkin only
 #   plan-review --slug <slug> --scenarios                       print scenarios as JSON
+#   plan-review --slug <slug> --find-specs --base <ref> --spec-dirs <a,b>
+#               map each scenario to the spec files that carry its id, searching
+#               only spec files changed since <ref> (the feature's own specs)
+#   plan-review --slug <slug> --claim <token> [--force]          take the plan lease
+#   plan-review --slug <slug> --release <token>                 give it back
+#
+# The lease. Two sessions once processed the same feature's comments at once,
+# and one froze a revision while the other was half-way through editing the
+# sources. A session that will edit the sources takes the lease first (a token
+# it makes up and keeps); while a lease is held, rendering needs `--lease
+# <token>` naming it. A lease lapses after LEASE_HOURS. Rendering also holds an
+# exclusive lock on plan-review/.lock, so two renders never interleave.
 #
 # Output, under specs/<slug>/plan-review/:
 #   rev-<N>/src/      the frozen sources of each revision (the diffs come from these)
@@ -66,6 +78,9 @@ module PlanReview
   DISPOSITIONS = %w[applied answered declined needs-human].freeze
   COMMENT_FIELDS = %w[thread author where comment disposition response].freeze
   PRIORITY_RE = /\A@P[123]\z/
+  # An id inside a spec file: not part of a longer word or id (MAC-1, AC-12, AC-1a).
+  SPEC_ID_RE = /(?<![A-Za-z0-9_-])AC-(\d+[a-z]?)(?![0-9A-Za-z])/
+  LEASE_HOURS = 2
 
   module_function
 
@@ -74,8 +89,18 @@ module PlanReview
     feature = nil
     pending_tags = []
     scenarios = []
+    in_doc = nil
     text.each_line.with_index(1) do |raw, lineno|
       line = raw.strip
+      # Doc strings (""" or ```) hold free text: a line in one that starts with @
+      # is not a tag.
+      if in_doc
+        in_doc = nil if line.start_with?(in_doc)
+        next
+      elsif (fence = line[/\A("""|```)/, 1])
+        in_doc = fence
+        next
+      end
       next if line.empty? || line.start_with?("#")
 
       if line.start_with?("@")
@@ -86,7 +111,8 @@ module PlanReview
       elsif (m = SCENARIO_RE.match(line))
         scenarios << { "name" => m[2], "line" => lineno, "tags" => pending_tags, "steps" => [] }
         pending_tags = []
-      elsif line =~ /\A(Background|Rule):/
+      elsif line =~ /\A(Background|Rule|Examples|Scenarios):/
+        # Tags above these belong to them, never to the next scenario.
         pending_tags = []
       elsif scenarios.any? && line =~ /\A(Given|When|Then|And|But|\*)\s/
         scenarios.last["steps"] << line
@@ -146,8 +172,14 @@ module PlanReview
     Dir.glob(File.join(review_dir, "rev-*", "src")).map { |p| p[%r{rev-(\d+)/src\z}, 1]&.to_i }.compact.select { |r| r < n }.max
   end
 
+  # One past the highest number ever used, on disk or in the history. A
+  # withdrawn revision's number is never reused: an approval names a number, and
+  # it must keep meaning the content that was approved.
   def next_revision(review_dir)
-    Dir.glob(File.join(review_dir, "rev-*")).map { |p| p[/rev-(\d+)\z/, 1]&.to_i }.compact.max.to_i + 1
+    on_disk = Dir.glob(File.join(review_dir, "rev-*")).map { |p| p[/rev-(\d+)\z/, 1]&.to_i }.compact
+    history_path = File.join(review_dir, "revisions.json")
+    recorded = File.file?(history_path) ? JSON.parse(File.read(history_path)).map { |h| h["revision"].to_i } : []
+    (on_disk + recorded).max.to_i + 1
   end
 
   def read_sources(dir)
@@ -196,7 +228,9 @@ module PlanReview
       slug: slug, sources: sources, history: history, scenarios: parsed["scenarios"],
       feature: parsed["feature"], sections: SECTIONS
     }
-    json = JSON.generate(data).gsub("</", "<\\/")
+    # Every < > & as a \u escape: inside the data <script>, "</" would end it and
+    # "<!--" followed by "<script" would stop its real end tag from closing it.
+    json = JSON.generate(data).gsub(/[<>&]/) { |c| format("\\u%04x", c.ord) }
     title = "#{slug} plan review"
     TEMPLATE
       .gsub("%%TITLE%%") { CGI.escapeHTML(title) }
@@ -211,11 +245,22 @@ module PlanReview
       o.on("--comments FILE") { |v| opts[:comments] = v }
       o.on("--lint") { opts[:lint] = true }
       o.on("--scenarios") { opts[:scenarios] = true }
+      o.on("--find-specs") { opts[:find_specs] = true }
+      o.on("--base REF") { |v| opts[:base] = v }
+      o.on("--spec-dirs DIRS") { |v| opts[:spec_dirs] = v.split(",").map(&:strip).reject(&:empty?) }
+      o.on("--claim TOKEN") { |v| opts[:claim] = v }
+      o.on("--release TOKEN") { |v| opts[:release] = v }
+      o.on("--lease TOKEN") { |v| opts[:lease] = v }
+      o.on("--force") { opts[:force] = true }
     end.parse!(argv)
     abort_usage("--slug is required") unless opts[:slug]
 
     root = ENV["CLAUDE_PROJECT_DIR"] || Dir.pwd
     dir = File.join(root, "specs", opts[:slug])
+    review_dir = File.join(dir, "plan-review")
+    return claim(review_dir, opts[:claim], opts[:force]) if opts[:claim]
+    return release(review_dir, opts[:release]) if opts[:release]
+
     feature = File.join(dir, "acceptance.feature")
     abort_usage("#{feature} not found") unless File.file?(feature)
 
@@ -230,6 +275,10 @@ module PlanReview
       puts JSON.pretty_generate(parsed["scenarios"].map { |s| s.slice("id", "priority", "layer", "name", "line") })
       return 0
     end
+    if opts[:find_specs]
+      abort_usage("--find-specs needs --base and --spec-dirs") unless opts[:base] && opts[:spec_dirs]
+      return find_specs(root, parsed, opts[:base], opts[:spec_dirs])
+    end
     return 0 if opts[:lint]
 
     abort_usage("--note is required: say what changed and why") if opts[:note].to_s.strip.empty?
@@ -238,7 +287,98 @@ module PlanReview
       comment_errors.each { |e| warn "plan-review: #{e}" }
       return 1
     end
-    publish(dir, opts[:slug], opts[:note], parsed, comments)
+    holder = lease_holder(review_dir)
+    if holder && holder["token"] != opts[:lease]
+      warn "plan-review: the plan lease is held by another session (since #{holder['at']}, " \
+           "until #{holder['expires']}); pass --lease <token> if it is yours, or ask the human"
+      return 1
+    end
+    FileUtils.mkdir_p(review_dir)
+    File.open(File.join(review_dir, ".lock"), File::RDWR | File::CREAT) do |lock|
+      unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+        warn "plan-review: another plan-review is writing this feature's revision; try again"
+        return 1
+      end
+      publish(dir, opts[:slug], opts[:note], parsed, comments)
+    end
+  end
+
+  # ---- the lease ------------------------------------------------------------
+
+  def lease_path(review_dir)
+    File.join(review_dir, "lease.json")
+  end
+
+  # The live lease, or nil when there is none or it has lapsed.
+  def lease_holder(review_dir)
+    path = lease_path(review_dir)
+    return nil unless File.file?(path)
+
+    lease = JSON.parse(File.read(path))
+    Time.parse(lease["expires"]) > Time.now ? lease : nil
+  rescue JSON::ParserError, ArgumentError, TypeError
+    nil
+  end
+
+  def claim(review_dir, token, force)
+    holder = lease_holder(review_dir)
+    if holder && holder["token"] != token && !force
+      warn "plan-review: the plan lease is held by another session until #{holder['expires']}; " \
+           "take it over only on the human's say-so (--force)"
+      return 1
+    end
+    FileUtils.mkdir_p(review_dir)
+    now = Time.now.utc
+    lease = { "token" => token, "at" => now.iso8601, "expires" => (now + (LEASE_HOURS * 3600)).iso8601 }
+    File.write(lease_path(review_dir), "#{JSON.generate(lease)}\n")
+    puts JSON.generate(lease)
+    0
+  end
+
+  def release(review_dir, token)
+    holder = lease_holder(review_dir)
+    if holder && holder["token"] != token
+      warn "plan-review: the plan lease is held by another session; not released"
+      return 1
+    end
+    FileUtils.rm_f(lease_path(review_dir))
+    0
+  end
+
+  # ---- finding each scenario's spec -----------------------------------------
+
+  # Spec files under dirs that changed since the merge base with base, committed
+  # or not. Only these can prove this feature's scenarios: ids restart at AC-1 in
+  # every feature, so an older feature's AC-1 spec elsewhere proves nothing here.
+  def changed_spec_files(root, base, dirs)
+    merge_base, ok = git(root, "merge-base", base, "HEAD")
+    raise "git merge-base #{base} HEAD failed" unless ok
+
+    diffed, = git(root, "diff", "--name-only", "--diff-filter=AMR", merge_base.strip, "--", *dirs)
+    untracked, = git(root, "ls-files", "--others", "--exclude-standard", "--", *dirs)
+    (diffed.split("\n") + untracked.split("\n")).uniq.select { |f| File.file?(File.join(root, f)) }.sort
+  end
+
+  def git(root, *args)
+    out, status = Open3.capture2("git", "-C", root, *args)
+    [out, status.success?]
+  end
+
+  def find_specs(root, parsed, base, dirs)
+    files = changed_spec_files(root, base, dirs)
+    found = Hash.new { |h, k| h[k] = [] }
+    files.each do |f|
+      File.read(File.join(root, f)).scan(SPEC_ID_RE) { |(id)| found["AC-#{id}"] << f }
+    end
+    rows = parsed["scenarios"].map do |s|
+      s.slice("id", "priority", "layer", "name").merge("files" => found[s["id"]].uniq)
+    end
+    puts JSON.pretty_generate({ "base" => base, "searched" => files, "scenarios" => rows,
+                                "missing" => rows.select { |r| r["files"].empty? }.map { |r| r["id"] } })
+    0
+  rescue RuntimeError => e
+    warn "plan-review: #{e.message}"
+    2
   end
 
 
@@ -250,8 +390,8 @@ module PlanReview
     prev = previous_revision(review_dir, revision)
     previous = prev ? read_sources(File.join(review_dir, "rev-#{prev}", "src")) : {}
     changed = diffs(previous, current)
-    if revision > 1 && changed.empty?
-      warn "nothing changed since rev #{revision - 1}; no revision written"
+    if prev && changed.empty?
+      warn "nothing changed since rev #{prev}; no revision written"
       return 1
     end
 
@@ -339,13 +479,19 @@ module PlanReview
     <main id="main"></main>
     <script id="data" type="application/json">%%DATA%%</script>
     <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
     <script>
     {
       const D = JSON.parse(document.getElementById("data").textContent);
       const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
       // The section supplies the heading, so a source's own leading H1 would repeat it.
-      const md = s => { s = s.replace(/^\s*# [^\n]*\n/, ""); return window.marked ? marked.parse(s) : "<pre>" + esc(s) + "</pre>"; };
+      // The sources quote issue text that other people wrote: rendered HTML goes
+      // through DOMPurify, and without it the source is shown as plain text.
+      const md = s => {
+        s = s.replace(/^\s*# [^\n]*\n/, "");
+        return window.marked && window.DOMPurify ? DOMPurify.sanitize(marked.parse(s)) : "<pre>" + esc(s) + "</pre>";
+      };
       const last = D.history[D.history.length - 1];
       const sources = D.sections.filter(([f]) => D.sources[f] != null);
 

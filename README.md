@@ -153,6 +153,8 @@ Add this to your `.gitignore`:
 
 ```
 specs/*/status/
+specs/*/plan-review/lease.json
+specs/*/plan-review/.lock
 .claude/logs/
 tmp/qa-evidence/
 ```

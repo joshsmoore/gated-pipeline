@@ -75,10 +75,20 @@ one, blocks the commit; if it is `none`, nothing does, so don't). Text evidence
   return `BLOCKED` saying no boot command is configured and no app is running.
 
 ### 4. Run the acceptance specs
+**Only for a feature with an `acceptance.feature`.** An older feature skips this
+step: its scenarios are checked live (step 5) and for coverage (step 6), as
+before.
+
 Every scenario must be proved by an automated full-stack spec. For each `@AC-<n>`:
-- Find its spec: `grep -rlE "AC-<n>\b"` over the profile's **Specs** directories
-  (End-to-end / system for a browser scenario; Request / integration for
-  `@non-ui`). A browser scenario proved only by a request spec counts as missing.
+- Find its spec with the tool, not a grep: ids restart at AC-1 in every feature,
+  so only spec files this feature changed can prove its scenarios.
+  ```bash
+  ${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --find-specs \
+    --base origin/<default> --spec-dirs <end-to-end dir>,<request dir>
+  ```
+  It lists, per scenario, the changed spec files that carry its exact id, and
+  the ids with none (`missing`). A browser scenario whose only file is in the
+  Request / integration directory counts as missing.
 - Run all the found files with the profile's **Specs → Run acceptance specs**
   command (`{files}` filled in). Record, per scenario: the spec file and example,
   and PASS or FAIL with the failure message.
@@ -86,8 +96,8 @@ Every scenario must be proved by an automated full-stack spec. For each `@AC-<n>
   priority. If the command is `none`, every scenario is reported `UNPROVED` and the
   verdict is `BLOCKERS`, with "configure Specs → Run acceptance specs" as the fix.
 - Known-flake exemption: an example listed under **Specs → Known flakes** that
-  fails is re-run once. Still red, it is reported as a known flake, not a blocker,
-  and the scenario still needs its live drive to pass.
+  fails is re-run once. Still red, the scenario is marked `FLAKE`: not a blocker
+  if its live drive passes (the verdict rule in step 8 counts it).
 
 ### 5. Drive each acceptance scenario (live)
 The spec proves the behaviour is pinned; the live drive proves the assembled app
@@ -131,8 +141,9 @@ Write `specs/<NNN>-<slug>/QA-REPORT.md` containing:
 - **Coverage gaps** — P1 scenarios with no automated spec, and any missing spec a
   touched **Critical flows** entry names.
 - **Known-red / flaky** — anything excluded from the verdict and why.
-- **Verdict** — `READY` when every scenario has a passing full-stack spec and
-  passed its live drive, and no blocker was found above. Otherwise `BLOCKERS`,
+- **Verdict** — `READY` when every scenario has a full-stack spec that passed
+  (or is `FLAKE`: a listed known flake, red twice) and passed its live drive, and
+  no blocker was found above. Otherwise `BLOCKERS`,
   with the blocking list. Advisory coverage gaps don't block. (Older features with
   no `acceptance.feature`: `READY` when all P1 scenarios pass, as before.) The
   verdict is decided by this rule, not by the dispatching prompt, and once written

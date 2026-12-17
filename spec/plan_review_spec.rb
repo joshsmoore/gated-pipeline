@@ -4,6 +4,7 @@ require "rspec"
 require "tmpdir"
 require "json"
 require "fileutils"
+require "stringio"
 
 # bin/plan-review freezes each plan round as a numbered revision and renders it
 # with a diff against the round before, so the human reviews changes, not rereads.
@@ -40,6 +41,44 @@ RSpec.describe PlanReview do
 
     it "collects the steps under each scenario" do
       expect(scenarios.first["steps"]).to eq(['Given a saved resume', 'When I click "Export PDF"', "Then a PDF downloads"])
+    end
+  end
+
+  describe ".parse with outlines and doc strings" do
+    it "does not give an Examples block's tags to the next scenario" do
+      text = <<~GHERKIN
+        Feature: F
+          @AC-1 @P2
+          Scenario Outline: A <n>
+            Given <n>
+            Then ok
+            @P1
+            Examples:
+              | n |
+              | 1 |
+
+          @AC-2
+          Scenario: B
+            Given x
+            Then y
+      GHERKIN
+      parsed = described_class.parse(text)
+      expect(parsed["scenarios"].last["priority"]).to be_nil
+      expect(described_class.lint(parsed)).to include(a_string_matching(/B\): no priority tag/))
+    end
+
+    it "ignores lines inside a doc string" do
+      text = <<~GHERKIN
+        Feature: F
+          @AC-1 @P1
+          Scenario: A
+            Given a note:
+              """
+              @AC-9 @P3
+              """
+            Then ok
+      GHERKIN
+      expect(described_class.parse(text)["scenarios"].map { |sc| [sc["id"], sc["priority"]] }).to eq([%w[AC-1 P1]])
     end
   end
 
@@ -156,6 +195,104 @@ RSpec.describe PlanReview do
       expect(File.read(File.join(review, "index.html"))).to include("-One commit.").and include("+Three commits.")
     end
 
+    it "never reuses the number of a withdrawn revision" do
+      publish("first draft")
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nTwo commits.\n")
+      publish("second")
+      FileUtils.rm_rf(File.join(review, "rev-2"))
+      File.write(File.join(dir, "plan.md"), "# Plan\n\nThree commits.\n")
+      publish("third")
+      expect(JSON.parse(File.read(File.join(review, "revisions.json"))).map { |h| h["revision"] }).to eq([1, 2, 3])
+    end
+
+    context "with a plan lease" do
+      def render(*extra)
+        described_class.run(["--slug", "099-x", "--note", "n", *extra])
+      end
+
+      before { expect { described_class.run(["--slug", "099-x", "--claim", "abc"]) }.to output.to_stdout }
+
+      it "refuses a render that does not name the lease" do
+        expect { expect(render).to eq(1) }.to output(/held by another session/).to_stderr
+      end
+
+      it "renders for the lease holder" do
+        expect { expect(render("--lease", "abc")).to eq(0) }.to output(/"revision":1/).to_stdout
+      end
+
+      it "refuses another session's claim" do
+        expect { expect(described_class.run(["--slug", "099-x", "--claim", "xyz"])).to eq(1) }.to output(/held by another session/).to_stderr
+      end
+
+      it "lets the human hand the lease over with --force" do
+        expect { described_class.run(["--slug", "099-x", "--claim", "xyz", "--force"]) }.to output(/xyz/).to_stdout
+        expect { expect(render("--lease", "xyz")).to eq(0) }.to output.to_stdout
+      end
+
+      it "lapses, so a dead session cannot block the feature" do
+        path = File.join(review, "lease.json")
+        File.write(path, JSON.generate(JSON.parse(File.read(path)).merge("expires" => (Time.now - 1).utc.iso8601)))
+        expect { expect(render).to eq(0) }.to output.to_stdout
+      end
+
+      it "is given back by its holder" do
+        expect(described_class.run(["--slug", "099-x", "--release", "abc"])).to eq(0)
+        expect { expect(render).to eq(0) }.to output.to_stdout
+      end
+    end
+
+    it "refuses to render while another render holds the lock" do
+      FileUtils.mkdir_p(review)
+      File.open(File.join(review, ".lock"), File::RDWR | File::CREAT) do |held|
+        held.flock(File::LOCK_EX)
+        expect { expect(described_class.run(["--slug", "099-x", "--note", "n"])).to eq(1) }.to output(/another plan-review/).to_stderr
+      end
+    end
+
+    describe "--find-specs" do
+      def git(*args)
+        system("git", "-C", root, *args, out: File::NULL, err: File::NULL) || raise("git #{args.join(' ')} failed")
+      end
+
+      def found
+        out = StringIO.new
+        $stdout = out
+        described_class.run(["--slug", "099-x", "--find-specs", "--base", "main", "--spec-dirs", "spec/system"])
+        JSON.parse(out.string)
+      ensure
+        $stdout = STDOUT
+      end
+
+      before do
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        FileUtils.mkdir_p(File.join(root, "spec", "system"))
+        File.write(File.join(root, "spec", "system", "old_spec.rb"), 'it "AC-1: an older feature" do end')
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        git("checkout", "-q", "-b", "feature")
+      end
+
+      it "does not count an older feature's spec with the same id" do
+        expect(found["missing"]).to eq(%w[AC-1 AC-2])
+      end
+
+      it "finds this feature's specs, committed or not" do
+        File.write(File.join(root, "spec", "system", "export_spec.rb"), 'it "AC-1: exports" do end')
+        git("add", "-A")
+        git("commit", "-q", "-m", "spec")
+        File.write(File.join(root, "spec", "system", "retry_spec.rb"), 'it "AC-2: retries" do end')
+        expect(found["scenarios"].map { |r| [r["id"], r["files"]] })
+          .to eq([["AC-1", ["spec/system/export_spec.rb"]], ["AC-2", ["spec/system/retry_spec.rb"]]])
+      end
+
+      it "matches the id exactly" do
+        File.write(File.join(root, "spec", "system", "x_spec.rb"), 'it "MAC-1, AC-12 and AC-2a" do end')
+        expect(found["missing"]).to eq(%w[AC-1 AC-2])
+      end
+    end
+
     it "refuses a revision in which nothing changed" do
       publish("first draft")
       expect { expect(described_class.run(["--slug", "099-x", "--note", "again"])).to eq(1) }.to output(/nothing changed/).to_stderr
@@ -164,6 +301,14 @@ RSpec.describe PlanReview do
     it "refuses to render a feature that fails lint" do
       File.write(File.join(dir, "acceptance.feature"), feature.sub("@AC-1 ", ""))
       expect { expect(described_class.run(["--slug", "099-x", "--note", "x"])).to eq(1) }.to output(/failed lint/).to_stderr
+    end
+
+    it "keeps an HTML comment opener in a source out of the page's data block" do
+      File.write(File.join(dir, "plan.md"), "<!-- <script src=x> -->\n")
+      publish("first draft")
+      data = File.read(File.join(review, "index.html"))[%r{<script id="data" type="application/json">(.*?)</script>}m, 1]
+      expect(data).not_to include("<")
+      expect(JSON.parse(data)["sources"]["plan.md"]).to eq("<!-- <script src=x> -->\n")
     end
 
     it "keeps a closing script tag in a source from ending the page's data block" do

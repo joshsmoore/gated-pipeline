@@ -687,7 +687,7 @@ module ClaudeStatus
         <div class="gates">
           #{gate.call(d[:plan_present], 'Planning', "plan.md#{d[:spec_present] ? ' + spec.md' : ''} present · #{o[:runs]} run(s)")}
           #{gate.call(o[:adversary_ran], 'Adversary review', o[:adversary_ran] ? h(o[:verdict] || 'ran') : 'not run')}
-          #{gate.call(o[:approval_recorded], 'Approval / integration branch', o[:approval_recorded] ? "recorded#{o[:approved_revision] ? " · plan rev #{o[:approved_revision]}" : ''}" : 'pending')}
+          #{gate.call(o[:approval_recorded], 'Approval / integration branch', o[:approval_recorded] ? "recorded#{o[:approved_revision] ? " · plan rev #{h(o[:approved_revision].to_s)}" : ''}" : 'pending')}
           #{gate.call(d[:qa][:verdict] == 'READY', 'QA acceptance', d[:qa][:verdict] ? h(d[:qa][:verdict]) : 'not run')}
         </div>
         #{(o[:blockers].to_i.positive? || o[:concerns].to_i.positive?) ? "<div class=\"callout\">Adversary logged #{o[:blockers]} blocker mention(s) and #{o[:concerns]} concern mention(s) — see orchestration-log.md.</div>" : ''}

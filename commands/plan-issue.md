@@ -227,9 +227,23 @@ spec file and what it asserts.
   the human must decide goes into `questions.md`.
 
 ## 5b. Render the revision
+**Hold the plan lease.** Only one session may edit this feature's plan sources
+and render its revisions at a time: two sessions once did, and one froze a
+revision while the other was half-way through its edits. The first time this
+session is about to render (or, in §6b, edit), make a token and claim the lease:
+```bash
+openssl rand -hex 4   # once per session: this is <token>
+${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --claim <token>
+```
+Shell variables don't last from one command to the next, so remember the token's
+value and write it literally in every later call.
+If the claim is refused, another session holds the plan. STOP and tell the human;
+take it over (`--claim <token> --force`) only if they say so. The lease lapses
+after two hours, and §7 gives it back.
+
 Once the blockers are folded in, render the sources as the next revision:
 ```bash
-${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --note "<what changed and why>"
+${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --lease <token> --note "<what changed and why>"
 ```
 Revision 1's note is "First draft for review". Each later note names what the
 human asked for and what changed in response. If the Gherkin fails lint, fix it
@@ -291,7 +305,11 @@ line of the diff, a question. This step turns those comments into the next
 revision. It needs the artifacts tools (`read_comments`, `reply_comment`,
 `resolve_comment`); without them, say so and ask for the feedback in chat.
 
-0. **Watch the artifact.** Call `watch` with the slug from
+0. **Hold the plan lease** (§5b) before reading or editing anything. Refused:
+   STOP, and tell the human another session is working on this plan. A comment
+   notification that arrives in a session that does not hold the lease is
+   reported to the human, not processed.
+   **Watch the artifact.** Call `watch` with the slug from
    `plan-review/artifact.json`. Comments the human sends to Claude go live only
    to the local session that created the artifact; `watch` arms live delivery
    for cloud sessions, and in a local session it answers "not armed". Either way,
@@ -337,7 +355,7 @@ revision. It needs the artifacts tools (`read_comments`, `reply_comment`,
 6. **Render the next revision** with §5b, passing the decisions so the page shows
    each comment beside the change that answered it:
    ```bash
-   ${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> \
+   ${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug <NNN>-<slug> --lease <token> \
      --note "Review comments: <n> applied, <n> answered, <n> declined, <n> for you" \
      --comments specs/<NNN>-<slug>/plan-review/comments-rev-<N+1>.json
    ```
@@ -399,6 +417,9 @@ When the human approves:
   the default branch until the whole feature is done** (keeps half-baked work
   out of the auto-deploy path).
 - Record the integration branch name **and the worktree path** in the run-log.
+- Give the plan lease back: `${CLAUDE_PLUGIN_ROOT}/bin/plan-review --slug
+  <NNN>-<slug> --release <token>`. A change after approval is a new round, which
+  claims it again.
 - **State the approval and the decomposition:**
   ```bash
   claude-state --slug <NNN>-<slug> --gate plan --assert \

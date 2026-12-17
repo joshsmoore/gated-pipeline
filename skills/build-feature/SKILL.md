@@ -119,15 +119,24 @@ which the metrics can't see:
 
 Decide every finding: fix it, or keep the code with a reason. Count them for §5.
 
-**Acceptance gate.** Find each scenario's spec (`grep -rl "AC-<n>\b"` over the
-profile's spec directories) and run them with the profile's **Specs → Run
-acceptance specs** command. Every scenario needs one passing spec. Then
-revert-proof the new ones: in a scratch worktree at `origin/<default>` (`git
-worktree add --detach`), copy in only the new spec files and the test support they
-need, run them, and confirm each one fails. Remove the scratch worktree after. If
-the specs can't run from a second checkout (for example, the stack mounts only this
-worktree), say so in the PR body and count those specs as not revert-proofed. A spec that passes without the feature proves nothing:
-rewrite it. If the profile's command is `none`, say the gate was skipped.
+**Acceptance gate.** Find each scenario's spec with `${CLAUDE_PLUGIN_ROOT}/bin/plan-review
+--slug <NNN>-<slug> --find-specs --base origin/<default> --spec-dirs <the profile's
+spec directories>`. It searches only spec files this branch changed, because ids
+restart at AC-1 in every feature. Run them with the profile's **Specs → Run
+acceptance specs** command. Every scenario needs one passing spec.
+
+Then revert-proof the new ones: in a scratch worktree at `origin/<default>` (`git
+worktree add --detach`), copy in the new spec files and the test support they need
+(factories, helpers), run them, and read each failure. **Only an assertion failure
+on the scenario's `Then` counts**: an expectation that was not met. A load error,
+a missing class, constant, route or factory, or any error raised before the `Then`
+proves nothing, because it fails whether or not the behaviour exists. Such a spec
+is not revert-proofed: try again with that dependency stubbed in the scratch tree
+only, or report it as not revert-proofed. A spec that passes without the feature
+proves nothing: rewrite it. Remove the scratch worktree after. If the specs can't
+run from a second checkout (for example, the stack mounts only this worktree), say
+so in the PR body and count them as not revert-proofed. If the profile's command
+is `none`, say the gate was skipped.
 
 ## 5. Push, PR, CI
 1. Quality gate green, then push and open a **draft** PR to the default branch. The
