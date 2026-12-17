@@ -415,8 +415,9 @@ in chat: the gate stays a separate human turn.
 
 ## 7. On approval — set up the branch + worktree, then STOP (this command never writes code)
 When the human approves:
-- **The approval is of the revision on the page.** If folding in their answers
-  changes any source (marking questions resolved, a reworded step), render one
+- **The approval is of the revision on the page.** Claim the plan lease (§5b)
+  before folding anything in, and give it back at the end of this section. If
+  folding in their answers changes any source (marking questions resolved, a reworded step), render one
   more revision with the note "Approved answers folded in" and record that
   revision as the approved one. If it changes a scenario or the design, it is a
   new round: render it, return to §6 and ask again.

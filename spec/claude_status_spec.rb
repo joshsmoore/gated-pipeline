@@ -259,6 +259,10 @@ RSpec.describe ClaudeStatus do
       expect(warning(nil, 2, recorded: false)).to be_nil
     end
 
+    it "reads a revision stated as a string" do
+      expect(warning("2", 3)).to eq("plan rev 3 is newer than the approved rev 2: re-approve before building")
+    end
+
     it "says nothing for a plan made before plan-review existed" do
       expect(warning(nil, nil)).to be_nil
     end

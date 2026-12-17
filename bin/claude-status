@@ -408,15 +408,22 @@ module ClaudeStatus
   # building on it is the 031/039/054 failure this is here to show.
   def latest_plan_revision(base)
     history = read_json(File.join(base, "plan-review", "revisions.json"))
-    history.is_a?(Array) ? history.map { |h| h["revision"] }.compact.max : nil
+    history.is_a?(Array) ? history.map { |h| as_int(h.is_a?(Hash) ? h["revision"] : nil) }.compact.max : nil
+  end
+
+  # A revision stated by a model can arrive as "3"; read it as 3, and anything
+  # that isn't a whole number as nil, rather than crash the whole status run.
+  def as_int(value)
+    value.is_a?(Integer) ? value : Integer(value.to_s, exception: false)
   end
 
   def revision_warning(orch, latest)
     return nil unless latest && orch[:approval_recorded]
-    return "approval names no plan revision; the latest is rev #{latest}" unless orch[:approved_revision]
-    return nil if orch[:approved_revision] >= latest
+    approved = as_int(orch[:approved_revision])
+    return "approval names no plan revision; the latest is rev #{latest}" unless approved
+    return nil if approved >= latest
 
-    "plan rev #{latest} is newer than the approved rev #{orch[:approved_revision]}: re-approve before building"
+    "plan rev #{latest} is newer than the approved rev #{approved}: re-approve before building"
   end
 
   def overlay_qa_state(qa, doc)

@@ -84,6 +84,38 @@ RSpec.describe PlanReview do
     end
   end
 
+  describe ".parse with Feature and Rule tags" do
+    let(:text) do
+      <<~GHERKIN
+        @P2
+        Feature: F
+          @non-ui
+          Rule: background export job
+            @AC-1
+            Scenario: Retries
+              Given x
+              Then y
+
+          Rule: screen
+            @AC-2 @P1
+            Scenario: Shows
+              Given x
+              Then y
+      GHERKIN
+    end
+
+    it "gives each scenario its Feature's and Rule's tags" do
+      expect(described_class.parse(text)["scenarios"].map { |sc| sc.slice("id", "priority", "layer") })
+        .to eq([{ "id" => "AC-1", "priority" => "P2", "layer" => "non-ui" },
+                { "id" => "AC-2", "priority" => "P2", "layer" => "ui" }])
+    end
+
+    it "flags an id on a Rule, where it can't name one scenario" do
+      parsed = described_class.parse(text.sub("@non-ui", "@non-ui @AC-9"))
+      expect(described_class.lint(parsed)).to include(a_string_matching(/@AC-9 on a Rule/))
+    end
+  end
+
   describe ".lint" do
     def errors_for(text)
       described_class.lint(described_class.parse(text))
@@ -263,6 +295,19 @@ RSpec.describe PlanReview do
       end
     end
 
+    it "checks the lease while holding the lock, so a claim can't slip in between" do
+      checked_locked = nil
+      allow(described_class).to receive(:lease_holder).and_wrap_original do |m, *args|
+        lock = File.open(File.join(review, ".lock"), File::RDWR | File::CREAT)
+        checked_locked = !lock.flock(File::LOCK_EX | File::LOCK_NB)
+        lock.close
+        m.call(*args)
+      end
+      FileUtils.mkdir_p(review)
+      expect { described_class.run(["--slug", "099-x", "--note", "n"]) }.to output.to_stdout
+      expect(checked_locked).to be(true)
+    end
+
     it "refuses to render while another render holds the lock" do
       FileUtils.mkdir_p(review)
       File.open(File.join(review, ".lock"), File::RDWR | File::CREAT) do |held|
@@ -352,6 +397,22 @@ RSpec.describe PlanReview do
         git("add", "-A")
         git("commit", "-q", "-m", "spec")
         expect(found["scenarios"].first["files"]).to eq(["spec/system/export_spec.rb"])
+      end
+
+      it "does not count a spec moved in from outside the spec dirs" do
+        FileUtils.mkdir_p(File.join(root, "spec", "features"))
+        File.write(File.join(root, "spec", "features", "older_spec.rb"), "it \"AC-1: an older export\" do end\nx = 1\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "older")
+        git("config", "diff.renames", "false")
+        base_sha = `git -C "#{root}" rev-parse HEAD`.strip
+        git("mv", "spec/features/older_spec.rb", "spec/system/older_spec.rb")
+        git("commit", "-q", "-m", "move")
+        out = StringIO.new
+        $stdout = out
+        described_class.run(["--slug", "099-x", "--find-specs", "--base", base_sha, "--spec-dirs", "spec/system"])
+        $stdout = STDOUT
+        expect(JSON.parse(out.string)["missing"]).to eq(%w[AC-1 AC-2])
       end
 
       it "matches the id exactly" do

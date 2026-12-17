@@ -90,6 +90,9 @@ module PlanReview
     pending_tags = []
     scenarios = []
     in_doc = nil
+    feature_tags = []
+    rule_tags = []
+    misplaced = []
     text.each_line.with_index(1) do |raw, lineno|
       line = raw.strip
       # Doc strings (""" or ```) hold free text: a line in one that starts with @
@@ -107,11 +110,22 @@ module PlanReview
         pending_tags.concat(line.split(/\s+/).take_while { |t| t.start_with?("@") })
       elsif line =~ /\AFeature:\s*(.*)\z/
         feature = Regexp.last_match(1)
+        # Gherkin tags are inherited: a Feature's and a Rule's apply to every
+        # scenario under them (a @non-ui on a Rule makes all of its scenarios
+        # non-ui).
+        feature_tags = pending_tags
+        misplaced.concat(pending_tags.grep(ID_RE).map { |t| "#{t} on the Feature (line #{lineno})" })
+        rule_tags = []
+        pending_tags = []
+      elsif line =~ /\ARule:/
+        rule_tags = pending_tags
+        misplaced.concat(pending_tags.grep(ID_RE).map { |t| "#{t} on a Rule (line #{lineno})" })
         pending_tags = []
       elsif (m = SCENARIO_RE.match(line))
-        scenarios << { "name" => m[2], "line" => lineno, "tags" => pending_tags, "steps" => [] }
+        tags = (feature_tags + rule_tags + pending_tags).uniq
+        scenarios << { "name" => m[2], "line" => lineno, "tags" => tags, "own_tags" => pending_tags, "steps" => [] }
         pending_tags = []
-      elsif line =~ /\A(Background|Rule|Examples|Scenarios):/
+      elsif line =~ /\A(Background|Examples|Scenarios):/
         # Tags above these belong to them, never to the next scenario.
         pending_tags = []
       elsif scenarios.any? && line =~ /\A(Given|When|Then|And|But|\*)\s/
@@ -119,17 +133,19 @@ module PlanReview
       end
     end
     scenarios.each do |s|
-      s["id"] = s["tags"].find { |t| ID_RE.match?(t) }&.delete_prefix("@")
+      # An id names one scenario, so it is never inherited from a Feature or Rule.
+      s["id"] = s.delete("own_tags").find { |t| ID_RE.match?(t) }&.delete_prefix("@")
       s["priority"] = s["tags"].find { |t| PRIORITY_RE.match?(t) }&.delete_prefix("@")
       s["layer"] = s["tags"].include?("@non-ui") ? "non-ui" : "ui"
     end
-    { "feature" => feature, "scenarios" => scenarios }
+    { "feature" => feature, "scenarios" => scenarios, "misplaced_ids" => misplaced }
   end
 
   def lint(parsed)
     errors = []
     errors << "no `Feature:` line" unless parsed["feature"]
     errors << "no scenarios" if parsed["scenarios"].empty?
+    Array(parsed["misplaced_ids"]).each { |m| errors << "#{m}: an id belongs on one scenario" }
     seen = Hash.new(0)
     parsed["scenarios"].each do |s|
       where = "line #{s['line']} (#{s['name']})"
@@ -305,13 +321,17 @@ module PlanReview
       comment_errors.each { |e| warn "plan-review: #{e}" }
       return 1
     end
-    holder = lease_holder(review_dir)
-    if holder && holder["token"] != opts[:lease]
-      warn "plan-review: the plan lease is held by another session (since #{holder['at']}, " \
-           "until #{holder['expires']}); pass --lease <token> if it is yours, or ask the human"
-      return 1
+    # The lease is checked under the lock, so a claim can't land between the
+    # check and the render.
+    locked(review_dir, wait: false) do
+      holder = lease_holder(review_dir)
+      if holder && holder["token"] != opts[:lease]
+        warn "plan-review: the plan lease is held by another session (since #{holder['at']}, " \
+             "until #{holder['expires']}); pass --lease <token> if it is yours, or ask the human"
+        next 1
+      end
+      publish(dir, opts[:slug], opts[:note], parsed, comments)
     end
-    locked(review_dir, wait: false) { publish(dir, opts[:slug], opts[:note], parsed, comments) }
   end
 
   # Run the block holding an exclusive lock on plan-review/.lock. Renders don't
@@ -387,8 +407,11 @@ module PlanReview
     # (difftastic), fixed a/ b/ prefixes (not mnemonic ones). Header lines are
     # read only between "diff --git" and the first "@@", so an added line that
     # itself starts with "++ " is content, not a file name.
+    # Renames are detected explicitly and across the whole tree (no pathspec), so
+    # a spec moved into a spec dir is a rename, not a new file whose old ids all
+    # count as added; files are filtered to the dirs afterwards.
     git!(root, "diff", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
-         "--relative", "-U0", "--diff-filter=AMR", merge_base, "--", *dirs).each_line do |line|
+         "--relative", "--find-renames", "-U0", "--diff-filter=AMR", merge_base).each_line do |line|
       if line.start_with?("diff --git ")
         in_header = true
         file = nil
@@ -404,7 +427,8 @@ module PlanReview
       path = File.join(root, f)
       added[f].concat(read_text(path).lines) if File.file?(path)
     end
-    added
+    prefixes = dirs.map { |d| "#{d.chomp('/')}/" }
+    added.select { |f, _| prefixes.any? { |p| f.start_with?(p) } }
   end
 
   def git!(root, *args)
