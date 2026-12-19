@@ -77,7 +77,8 @@ GitHub MCP) — and route:
 
 ### A3. Open the feature→default-branch PR, or update the existing one
 - **If `/build-feature` already opened it:** keep its body and add the Verification
-  section below, plus `Closes #<issue>` if missing. Commit the run-record and
+  section below, update its Acceptance table with QA's results, and add
+  `Closes #<issue>` if missing. Commit the run-record and
   retrospective to the feature branch. Leave its draft/ready state alone.
 - **Otherwise,** compose the PR body from the artifacts (do NOT hand-wave — pull real content):
   - **Summary** — from `spec.md`/`plan.md` and the issue title.
@@ -87,6 +88,11 @@ GitHub MCP) — and route:
     URL recorded in `QA-REPORT.md`). Screenshots live on the issue, never in the
     PR — do not `git add` anything from the profile's **Evidence** screenshot
     directory.
+  - **Acceptance** — the approved plan revision and the plan artifact link (from
+    `plan-review/artifact.json`, when there is one), then one row per
+    `acceptance.feature` scenario:
+    id, name, the spec that proves it, and its QA result (spec and live). Take the
+    rows from `QA-REPORT.md`; don't re-derive them.
   - **`Closes #<issue>`** for the feature's issue.
 - Create it as a **draft** PR targeting `<default>` (human flips to ready + merges):
   `gh pr create --base <default> --head feature/<NNN>-<slug> --draft --title ... --body-file <tmp>`.
@@ -96,7 +102,8 @@ GitHub MCP) — and route:
 - Spawn the **`pipeline-retrospective`** subagent (`subagent_type:
   "gated-pipeline:pipeline-retrospective"`) with the paths to
   `orchestration-log.md`, `tasks.md` (if any), `status/state/`, `status/status.json`, `status/activity.jsonl`,
-  `QA-REPORT.md` (+ `plan.md`/`spec.md`, the issue ref). It writes
+  `QA-REPORT.md` (+ `plan.md`/`spec.md`, `acceptance.feature`,
+  `plan-review/revisions.json`, the issue ref). It writes
   `specs/<slug>/RETROSPECTIVE.md` and returns a short verdict + finding counts.
 - Surface its verdict to the human; append its top lessons to a repo-level
   `specs/PIPELINE-LEARNINGS.md` (create if absent) so improvements compound across

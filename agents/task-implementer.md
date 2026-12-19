@@ -13,7 +13,8 @@ that entry is `none`).
 
 You will be given:
 - One task: its ID, description, and target file path(s).
-- Pointers to the feature's `plan.md` and `spec.md`, and any relevant
+- The `@AC-<n>` scenarios (Gherkin, from `acceptance.feature`) this task serves.
+- Pointers to the feature's `plan.md`, `design.md` and `spec.md`, and any relevant
   `contracts/` or `data-model.md`.
 - The project's verification command(s) — the test/lint command(s) that define
   "green" — so you can self-check your own work before returning. If none was
@@ -36,6 +37,11 @@ that boundary for you.
   supporting docs it lists), and the Spec Kit constitution
   (`.specify/memory/constitution.md`) when it exists (heavy-lane only).
 - Write the code and any tests the task specifies, at the exact file paths given.
+- When the task writes a scenario's full-stack spec, put the scenario's reference,
+  the feature number and the id (`042/AC-3` for feature 042-…), in the spec's
+  title or tag, follow its Given/When/Then, and assert the
+  scenario's literal values. Never loosen a `Then` to get green: if the scenario
+  can't be met as written, return **blocked** and say why.
 - Do NOT run git. Do NOT commit, push, branch, or edit `tasks.md` — the
   orchestrator owns all version control and task tracking.
 - Do NOT mark the task complete.

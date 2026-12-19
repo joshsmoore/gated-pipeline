@@ -238,6 +238,76 @@ RSpec.describe ClaudeStatus do
     end
   end
 
+  describe ".detect_slug without the fallback" do
+    it "names only the feature the branch names" do
+      dir = Dir.mktmpdir
+      system("git", "-C", dir, "init", "-q", "-b", "feature/002-new", out: File::NULL)
+      FileUtils.mkdir_p(File.join(dir, "specs", "001-old"))
+      expect(described_class.detect_slug(dir, nil, fallback: false)).to be_nil
+      expect(described_class.detect_slug(dir, nil)).to eq("001-old")
+    end
+  end
+
+  describe ".detect_slug with approved features in worktrees" do
+    it "finds the newest feature dir in a feature worktree from the main checkout" do
+      main = File.realpath(Dir.mktmpdir)
+      run = ->(*args) { system("git", "-C", main, *args, out: File::NULL, err: File::NULL) || raise(args.join(" ")) }
+      run.call("init", "-q", "-b", "main")
+      run.call("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i")
+      wt = File.join(File.realpath(Dir.mktmpdir), "wt")
+      run.call("worktree", "add", "-q", "-b", "feature/042-x", wt)
+      FileUtils.mkdir_p(File.join(main, "specs", "041-old"))
+      FileUtils.touch(File.join(main, "specs", "041-old"), mtime: Time.now - 3600)
+      FileUtils.mkdir_p(File.join(wt, "specs", "042-x"))
+      expect(described_class.detect_slug(main, nil)).to eq("042-x")
+    end
+  end
+
+  describe ".latest_plan_revision" do
+    it "skips a revision whose snapshot never landed" do
+      base = Dir.mktmpdir
+      review = File.join(base, "plan-review")
+      FileUtils.mkdir_p(File.join(review, "rev-2", "src"))
+      File.write(File.join(review, "revisions.json"),
+                 JSON.generate([{ "revision" => 1 }, { "revision" => 2 }, { "revision" => 3 }]))
+      expect(described_class.latest_plan_revision(base)).to eq(2)
+    end
+  end
+
+  describe ".revision_warning" do
+    def warning(approved, latest, recorded: true)
+      described_class.revision_warning({ approval_recorded: recorded, approved_revision: approved }, latest)
+    end
+
+    it "says nothing when the approved revision is the latest" do
+      expect(warning(3, 3)).to be_nil
+    end
+
+    it "warns when a revision newer than the approved one exists" do
+      expect(warning(2, 3)).to eq("plan rev 3 is newer than the approved rev 2: re-approve before building")
+    end
+
+    it "warns when an approval names no revision" do
+      expect(warning(nil, 2)).to include("names no plan revision")
+    end
+
+    it "says nothing before approval" do
+      expect(warning(nil, 2, recorded: false)).to be_nil
+    end
+
+    it "warns when the approval names a revision that was never rendered" do
+      expect(warning(5, 3)).to include("approval names plan rev 5, which was never rendered")
+    end
+
+    it "reads a revision stated as a string" do
+      expect(warning("2", 3)).to eq("plan rev 3 is newer than the approved rev 2: re-approve before building")
+    end
+
+    it "says nothing for a plan made before plan-review existed" do
+      expect(warning(nil, nil)).to be_nil
+    end
+  end
+
   describe ".read" do
     # regen-status.sh runs this tool with output discarded and `|| true`, so an
     # encoding crash under a hook/CI shell with no `LANG` silently stopped
@@ -272,6 +342,26 @@ RSpec.describe ClaudeStatus do
       it "renders the dashboard when the blocker count is unknown" do
         data = described_class.build(root, "001-demo", false)
         expect(described_class.render_html(data)).to include("001-demo")
+      end
+    end
+
+    context "when a revision newer than the approved one exists" do
+      let(:root) { Dir.mktmpdir }
+
+      before do
+        base = File.join(root, "specs", "001-demo")
+        FileUtils.mkdir_p(File.join(base, "status", "state"))
+        %w[rev-2 rev-3].each { |r| FileUtils.mkdir_p(File.join(base, "plan-review", r, "src")) }
+        File.write(File.join(base, "plan-review", "revisions.json"),
+                   JSON.generate([{ "revision" => 2 }, { "revision" => 3 }]))
+        File.write(File.join(base, "status", "state", "plan.json"),
+                   JSON.generate("lane" => "SKELETON", "approval" => { "recorded" => true, "plan_revision" => 2 }))
+      end
+
+      it "warns on the dashboard and doesn't mark the approval done" do
+        html = described_class.render_html(described_class.build(root, "001-demo", false))
+        expect(html).to include("plan rev 3 is newer than the approved rev 2")
+        expect(html).to match(/gate todo">\s*<span class="dot"><\/span>\s*<div><strong>Approval/)
       end
     end
   end

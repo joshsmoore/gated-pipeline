@@ -15,8 +15,12 @@ stack-neutral: everything specific to your project lives in one profile file.
   draft a planning-ready issue → set its type → add to your Project → HALT → create
 
 /plan-issue <issue#>
-  fetch issue → route the lane → write the run-log → plan
-  → plan-adversary attacks it → APPROVAL GATE ✋ → cut the feature branch → STOP
+  fetch issue → route the lane → write the run-log → plan + Gherkin use cases
+  + diagrams + code design + open questions → plan-adversary attacks it
+  → render plan revision N as one page (diffed against N-1), published as the
+  feature's plan artifact → comment on it → /plan-issue <issue#> comments
+  → next revision answers each comment → APPROVAL GATE ✋
+  → use cases written into the issue → cut the feature branch → STOP
 
 /build-feature                   (default lane: one branch, one PR)
   skeleton commit → STOP A ✋ architecture review
@@ -30,8 +34,9 @@ stack-neutral: everything specific to your project lives in one profile file.
   → CI green → ready ✋ → you review and merge
 
 /qa-feature
-  boot the app → drive the acceptance criteria in a browser → evidence on the issue
-  → flag scenarios with no automated spec → QA-REPORT.md → READY / BLOCKERS ✋
+  run every use case's full-stack spec → boot the app → drive each one live
+  → evidence on the issue → QA-REPORT.md → READY / BLOCKERS ✋
+  (a use case with no passing full-stack spec blocks)
 
 /wrap-up
   open the feature → default-branch PR (the one deploy) → pipeline retrospective
@@ -59,6 +64,15 @@ Plugin commands are namespaced, so `/plan-issue` is invoked as
   lane, because review size is what keeps review honest.
 - **Review size is decoupled from deploy size.** Phase PRs target a feature integration
   branch. The default branch sees one PR per feature, after QA.
+- **One acceptance contract, from plan to ship.** The use cases are Gherkin
+  scenarios with ids (`AC-3`). The human approves them on the plan page, they're
+  copied into the issue, each task and commit names the ones it serves, each one
+  gets a full-stack spec carrying its reference (`042/AC-3`), QA blocks on any without a passing spec,
+  and the ship PR lists them with their results.
+- **Review changes, not rereads.** Every round of plan review is a numbered
+  revision with a diff against the one before, and approval names the revision
+  that gets built. Review by commenting on the page: the next revision lists each
+  comment with what was done about it, and replies on the page ([`reference/plan-review.md`](reference/plan-review.md)).
 - **Gates state their outcome as data.** Each gate writes JSON through `claude-state`;
   `claude-status` reads it instead of re-parsing prose (which got numbers wrong often
   enough to need this).
@@ -88,7 +102,8 @@ The hooks do nothing in projects without `.claude/pipeline.md`.
 
 - `git` and the [`gh` CLI](https://cli.github.com), authenticated. The pipeline is
   GitHub-centric: issues, PRs, CI status.
-- Ruby on the host for `claude-status` / `claude-state` (standard library only; the specs run on 3.3).
+- Ruby on the host for `claude-status` / `claude-state` / `plan-review` (standard library
+  only, Ruby 2.6 or later; the specs run on 3.3). `diff` on the path for `plan-review`.
 - `jq` for the activity-log hook (it no-ops without it).
 - A browser tool Claude can drive (Playwright MCP or similar) for `/qa-feature` and the
   smoke gate.
@@ -106,7 +121,7 @@ The hooks do nothing in projects without `.claude/pipeline.md`.
 | Prod contracts | lane routing, the `/quick` tripwire, the adversary's main hunt |
 | Architecture review | Stop A / Stop B in `/build-feature` |
 | Shared surfaces | the review gate re-runs other features' specs when these change |
-| Specs | QA's coverage check, known flakes |
+| Specs | where acceptance specs live, the command that runs them, known flakes |
 | Critical flows | journeys QA re-drives whenever a feature touches them |
 | UI | the per-task visual gate (optional) |
 | Issue tracker | issue types and Project for `/create-issue` |
@@ -123,8 +138,11 @@ Everything for a feature lives under `specs/<NNN>-<slug>/`:
 |---|---|---|
 | `orchestration-log.md` | `/plan-issue` | append-only audit trail: lane choice and evidence, decomposition, adversary findings and their dispositions, approvals. Edit the lane line and re-run to override. |
 | `plan.md`, `tasks.md` | `/plan-issue` | the plan and the phased task list |
+| `acceptance.feature` | `/plan-issue` | the use cases in Gherkin: the acceptance contract build, QA and the ship PR are held to |
+| `design.md`, `questions.md` | `/plan-issue` | Mermaid flow diagrams, the code design and acceptance coverage; open questions and suggestions |
+| `plan-review/` | `bin/plan-review` | `index.html`, the review page (use cases, rendered diagrams, code design, questions, and every revision's diff), published as one claude.ai artifact per feature and republished each revision; the per-revision snapshots the diffs come from; `revisions.json`; `artifact.json` (the artifact's link). Commit it. |
 | `spec.md`, `data-model.md`, `contracts/`… | `/plan-issue` (heavy lane) | Spec Kit artifacts |
-| `QA-REPORT.md` | `/qa-feature` | per-criterion PASS/FAIL, evidence, coverage gaps, verdict |
+| `QA-REPORT.md` | `/qa-feature` | per-scenario spec and live results, evidence, coverage gaps, verdict |
 | `status/` | hooks + `claude-status` | live dashboard (`status.html`), state JSON, activity log. Gitignore it. |
 | `run-record.json`, `RETROSPECTIVE.md` | `/wrap-up` | the durable record of the run and a review of the process itself |
 
@@ -163,7 +181,7 @@ a PR: merging is always the human's call.
 |---|---|
 | `plan-adversary` | attacks a plan for prod-contract bugs and hard-rule violations (read-only) |
 | `task-implementer` | implements exactly one task in a fresh context and self-verifies |
-| `qa-runner` | boots and drives the app against the acceptance criteria (report-only) |
+| `qa-runner` | runs each use case's full-stack spec, then drives the app through each one (report-only) |
 | `pipeline-retrospective` | reviews a finished run's records for gate leaks, friction and waste |
 
 ## Development
@@ -172,8 +190,8 @@ a PR: merging is always the human's call.
 rspec spec
 ```
 
-The specs cover the status tools' parsers and writers and need only Ruby and the
-`rspec` gem.
+The specs cover the status tools' parsers and writers and `plan-review`, and need
+only Ruby and the `rspec` gem.
 
 ## License
 
